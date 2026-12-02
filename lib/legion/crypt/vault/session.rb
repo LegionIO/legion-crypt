@@ -422,6 +422,16 @@ module Legion
           max = max.to_f
           max = nil unless max.positive?
 
+          # TEMP — rotation test hook. LEGION_CRYPT_TEST_TOKEN_MAX_TTL=<seconds>
+          # overrides the derived maximum so a full rotation cycle is observable
+          # (600 = 10m: successor mint inside the budget, deadline/promote at 10m,
+          # and the successor runs the same 10m clock while the var stays set).
+          # Remove after rotation testing.
+          if (override = ::ENV['LEGION_CRYPT_TEST_TOKEN_MAX_TTL'].to_i).positive?
+            max = override.to_f
+            log.warn "TEMP rotation test hook active: token max TTL forced to #{max.to_i}s (LEGION_CRYPT_TEST_TOKEN_MAX_TTL)"
+          end
+
           @state_mutex.synchronize do
             @token_max_ttl = max
             # Budget against the shorter of the startup maximum and this grant's
