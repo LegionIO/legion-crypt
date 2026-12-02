@@ -112,7 +112,7 @@ module Legion
 
         def logical_write(path:, data:, **)
           response = put(path: path, body: data, **)
-          log.info("Vault logical write response #{path}: #{Legion::JSON.dump(response)}")
+          log.info "Vault logical write completed path=#{path}"
           Secret.decode(data: response)
         end
 
