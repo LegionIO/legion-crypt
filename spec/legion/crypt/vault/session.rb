@@ -100,6 +100,14 @@ RSpec.describe Legion::Crypt::Vault::Session do
         expect(session.expires_at).to be_within(5).of(Time.now + 3600)
       end
 
+      it 'activates a non-renewable zero-TTL token without a rotation crash' do
+        stubs.get('/v1/auth/token/lookup-self') do
+          json_response(data: { ttl: 0, renewable: false, explicit_max_ttl: 0, policies: [], path: '' })
+        end
+
+        expect { session.activate!(token: 'static-token') }.not_to raise_error
+      end
+
       it 'fails adoption when the token lookup is forbidden' do
         stubs.get('/v1/auth/token/lookup-self') do
           json_response(data: { errors: ['permission denied'] }, status: 403)

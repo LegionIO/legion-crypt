@@ -26,9 +26,12 @@ class LeasesModuleHost
     sys.revoke(lease_id: lease_id, **)
   end
 
+  attr_writer :consumer_publish_entitled
+
   def initialize(logical:, sys:, lease_defs: {})
     @logical = logical
     @sys = sys
+    @consumer_publish_entitled = true
     @lease_defs = lease_defs
     @effective_defs = lease_defs.dup
     @active_leases = {}
@@ -47,7 +50,7 @@ class LeasesModuleHost
 
   def monotonic_now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
   def lifecycle_current?(*, **) = !@stopped
-  def consumer_publish_entitled? = true
+  def consumer_publish_entitled? = @consumer_publish_entitled
 end
 
 RSpec.describe Legion::Crypt::Vault::Leases do
@@ -153,6 +156,25 @@ RSpec.describe Legion::Crypt::Vault::Leases do
       expect(leases.active_leases[:postgresql][:expires_at]).to be > Time.now + 7000
     end
 
+    it 'restores the successor credential when entitlement is lost between the check and the publish' do
+      rotated_a = double('Secret', data: { username: 'a_user', password: 'a_pass' }, lease_id: 'lease-1', lease_duration: 7200, renewable?: true)
+      allow(sys).to receive(:renew).with(lease_id: 'lease-1').and_return(rotated_a)
+      candidate = double('candidate session')
+      allow(candidate).to receive(:lease_state).with(:postgresql).and_return(:switched)
+      allow(candidate).to receive(:lease_data).with(:postgresql).and_return(username: 'b_user', password: 'b_pass')
+      allow(Legion::Crypt::Vault).to receive(:candidate_session).and_return(candidate)
+      allow(leases).to receive(:consumer_publish_entitled?).and_return(true, false)
+      allow(leases).to receive(:trigger_reconnect).and_return(true)
+      published = []
+      allow(Legion::Crypt::Vault::ReferenceBindings).to receive(:publish) do |name:, data:|
+        published << [name, data]
+      end
+
+      leases.renew_lease(:postgresql, leases.active_leases[:postgresql].dup)
+
+      expect(published.last).to eq([:postgresql, { username: 'b_user', password: 'b_pass' }])
+    end
+
     it 'reissues a lease Vault will not renew' do
       lease = leases.active_leases[:postgresql]
       allow(sys).to receive(:renew).and_raise(Legion::Crypt::Vault::HTTPClientError.new(code: 403))
@@ -163,6 +185,35 @@ RSpec.describe Legion::Crypt::Vault::Leases do
 
       expect(leases.renew_lease(:postgresql, lease)).to be(true)
       expect(leases.fetch(:postgresql, :username)).to eq('new_user')
+    end
+  end
+
+  describe 'superseded-session behavior' do
+    before do
+      stub_reads
+      leases.acquire_initial_leases(definitions: lease_defs)
+    end
+
+    it 'drops a pending switch retry without publishing from a superseded session' do
+      leases.instance_variable_get(:@pending)[:postgresql] = { path: 'postgresql/creds/node', operation: :switch, next_attempt_at: 0 }
+      leases.consumer_publish_entitled = false
+
+      expect(leases.reverify_switch(name: :postgresql)).to be_nil
+      expect(leases.instance_variable_get(:@pending).key?(:postgresql)).to be(false)
+    end
+
+    it 'keeps the in-use lease ownership live when a superseded session reissues record-only' do
+      leases.consumer_publish_entitled = false
+      reissued = double('Secret', data: { username: 'db_user_2', password: 'db_pass_2' }, lease_id: 'lease-2',
+                        lease_duration: 3600, renewable?: true)
+      allow(logical).to receive(:read).with(path: 'postgresql/creds/node').and_return(reissued)
+      old_ownership = leases.active_leases[:postgresql][:ownership]
+
+      expect(Legion::Crypt::Vault::ReferenceBindings).not_to receive(:publish)
+      expect(leases.reissue_lease(:postgresql)).to be(false)
+
+      expect(leases.active_leases[:postgresql][:lease_id]).to eq('lease-2')
+      expect(leases.instance_variable_get(:@owned_leases)[old_ownership][:retired]).to be_falsy
     end
   end
 

@@ -187,6 +187,12 @@ module Legion
         # (:restored) abandons the attempt until the next rotation.
         def reverify_switch(name:)
           name = name.to_sym
+          unless consumer_publish_entitled?
+            # Superseded active: this retry is meaningless — the consumer belongs
+            # to the candidate. Drop the pending entry instead of republishing.
+            @state_mutex.synchronize { @pending.delete(name) }
+            return nil
+          end
           data = lease_data(name)
           return nil unless data
 
@@ -195,6 +201,7 @@ module Legion
           if outcome == true
             record_consumer_on(name, data)
             @state_mutex.synchronize { @pending.delete(name) }
+            restore_after_lost_entitlement(name: name) unless consumer_publish_entitled?
             :switched
           elsif restore_after_failed_switch(name: name, restore_data: restore_source_for(name))
             # Consumer is healthy on the previous credential: this credential was
@@ -239,9 +246,16 @@ module Legion
 
           previous = @state_mutex.synchronize { @active_leases[name] }
           unless consumer_publish_entitled?
-            # Superseded active during the handoff window: keep this session's
-            # record fresh without driving the consumer the candidate is moving.
-            commit_switch(name: name, candidate: candidate, data: data, previous: previous)
+            # Record-only: the consumer may still be on the previous credential
+            # until the candidate switches, so the previous ownership stays LIVE
+            # (retired and revoked only at this session's teardown). No publish,
+            # no reconnect, no retirement.
+            @state_mutex.synchronize do
+              @active_leases[name] = candidate
+              @lease_cache[name] = data
+              @pending.delete(name)
+              @wake.broadcast
+            end
             return :recorded
           end
           ReferenceBindings.publish(name: name, data: data)
@@ -249,6 +263,7 @@ module Legion
           if outcome == true
             commit_switch(name: name, candidate: candidate, data: data, previous: previous)
             record_consumer_on(name, data)
+            restore_after_lost_entitlement(name: name) unless consumer_publish_entitled?
             :switched
           elsif restore_after_failed_switch(name: name, restore_data: restore_data)
             # Consumer is healthy on the previous credential: this credential was
@@ -278,6 +293,30 @@ module Legion
           handle_exception(e, level: :error, operation: 'crypt.vault_leases.switch_lease', lease_name: name)
           schedule_retry(name: name, path: path, operation: :switch)
           :uncertain
+        end
+
+        # Post-publication fence: the entitlement check and the publish are NOT
+        # atomic — a handoff can start (or commit) in between. If this session
+        # lost entitlement after publishing, and the entitled successor (the
+        # candidate while the handoff is in flight, the active session after
+        # commit) already VERIFIED this lease, restore the successor's data and
+        # reconnect: the consumer converges on the winner's credential instead of
+        # one this session is about to have revoked.
+        def restore_after_lost_entitlement(name:, **)
+          name = name.to_sym
+          successor = Legion::Crypt::Vault.candidate_session(cluster_name: @cluster_name)
+          successor ||= Legion::Crypt::Vault.active_session(cluster_name: @cluster_name)
+          return unless successor
+          return if successor.equal?(self)
+          return unless successor.lease_state(name) == :switched
+
+          data = successor.lease_data(name)
+          return if data.nil? || data.empty?
+
+          ReferenceBindings.publish(name: name, data: data)
+          trigger_reconnect(name)
+        rescue StandardError => e
+          handle_exception(e, level: :warn, operation: 'crypt.vault_leases.restore_lost_entitlement', lease_name: name)
         end
 
         # Restores the previous credential pair and re-verifies the consumer.
@@ -441,6 +480,7 @@ module Legion
               ReferenceBindings.publish(name: name, data: new_data)
               outcome = trigger_reconnect(name)
               restore_after_failed_switch(name: name, restore_data: old_data) unless outcome == true
+              restore_after_lost_entitlement(name: name) unless consumer_publish_entitled?
             rescue StandardError => e
               handle_exception(e, level: :warn, operation: 'crypt.vault_leases.renew_lease_data_switch', lease_name: name)
             end

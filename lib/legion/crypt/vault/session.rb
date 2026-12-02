@@ -444,7 +444,10 @@ module Legion
             # own duration: a renewable grant's live deadline is its current TTL
             # (renewals keep extending it), so a short-lived grant must not read
             # as "near expiry" against a long maximum and loop into replacement.
-            base = [max, @lease_duration].min
+            # max is nil for a non-renewable zero-TTL grant (e.g. an adopted
+            # static token): compact before comparing, and budget 0 when nothing
+            # bounds the rotation.
+            base = [max, @lease_duration].compact.min
             @rotation_budget = base ? [HANDOFF_BUDGET, (base * 0.25)].min : 0
           end
         end
