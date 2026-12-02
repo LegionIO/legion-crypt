@@ -197,6 +197,100 @@ RSpec.describe Legion::Crypt::Vault::Session do
     end
   end
 
+  describe 'token death recovery' do
+    before do
+      stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+      session.activate!(auth: strategy)
+      # Facade-driven role: the session holds the active slot.
+      session.activated
+    end
+
+    it 'mints a successor through the registry when a reauthable token is terminally rejected' do
+      allow(Legion::Crypt::Vault).to receive(:request_successor).and_return(true)
+
+      session.send(:mark_token_rejected)
+
+      expect(session.send(:reauth_due?)).to be(true)
+      session.send(:next_step).call
+      expect(Legion::Crypt::Vault).to have_received(:request_successor).with(cluster_name: cluster_name, requester: session)
+    end
+
+    it 'attempts one renewal, then mints a successor when a reauthable token expires dead' do
+      stubs.put('/v1/auth/token/renew-self') { json_response(data: { errors: ['invalid token'] }, status: 403) }
+      allow(Legion::Crypt::Vault).to receive(:request_successor).and_return(true)
+      session.instance_variable_set(:@expires_at, Time.now - 10)
+
+      session.send(:next_step).call
+      expect(session.token_dead?).to be(true)
+
+      session.send(:next_step).call
+      expect(Legion::Crypt::Vault).to have_received(:request_successor).with(cluster_name: cluster_name, requester: session)
+    end
+
+    context 'with a non-reauthable grant (LDAP)' do
+      let(:auth_method) { 'ldap' }
+
+      it 'never mints a successor for a dead token — explicit login is the only recovery' do
+        allow(Legion::Crypt::Vault).to receive(:request_successor)
+
+        session.send(:mark_token_rejected)
+
+        expect(session.send(:reauth_due?)).to be(false)
+        session.send(:next_step).call
+        expect(Legion::Crypt::Vault).not_to have_received(:request_successor)
+      end
+    end
+  end
+
+  describe 'proactive replacement handoff' do
+    before do
+      stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+      session.activate!(auth: strategy)
+      session.activated
+    end
+
+    context 'when Vault stops extending the expiry on renewal' do
+      let(:initial_grant) { grant(token: 'old-token', ttl: 7200) }
+
+      it 'starts the handoff before the token expires, not at the startup maximum' do
+        # 2h grant; Vault now only extends to 1h — the effective maximum is hit.
+        stubs.put('/v1/auth/token/renew-self') do
+          json_response(data: { auth: { client_token: 'old-token', lease_duration: 3600, renewable: true } })
+        end
+        allow(Legion::Crypt::Vault).to receive(:request_successor).and_return(true)
+
+        expect(session.send(:handoff_due?)).to be(false)
+
+        session.send(:renew_token)
+
+        expect(session.send(:handoff_due?)).to be(true)
+        session.send(:next_step).call
+        expect(Legion::Crypt::Vault).to have_received(:request_successor).with(cluster_name: cluster_name, requester: session)
+      end
+    end
+
+    context 'with a non-renewable kerberos grant' do
+      let(:initial_grant) { grant(token: 'old-token', renewable: false) }
+
+      it 'starts the handoff inside the rotation budget, before the token expires' do
+        allow(Legion::Crypt::Vault).to receive(:request_successor).and_return(true)
+        session.instance_variable_set(:@expires_at, Time.now + 100)
+
+        expect(session.send(:handoff_due?)).to be(true)
+        session.send(:next_step).call
+        expect(Legion::Crypt::Vault).to have_received(:request_successor).with(cluster_name: cluster_name, requester: session)
+      end
+
+      it 'stays put while the token is far from expiry' do
+        allow(Legion::Crypt::Vault).to receive(:request_successor)
+
+        expect(session.send(:handoff_due?)).to be(false)
+        session.send(:next_step).call
+        expect(Legion::Crypt::Vault).not_to have_received(:request_successor)
+      end
+    end
+  end
+
   describe '#destroy_everything!' do
     let(:lease_defs) { { postgresql: { path: 'postgresql/creds/node' } } }
     let(:lease_body) do
@@ -227,7 +321,7 @@ RSpec.describe Legion::Crypt::Vault::Session do
       expect(requests).to include({ method: 'PUT', path: '/v1/sys/leases/revoke' })
       expect(requests).to include({ method: 'PUT', path: '/v1/auth/token/revoke-self' })
       expect(session.destroyed?).to be(true)
-      expect { session.logical.read(path: 'secret/data/any') }.to raise_error(IOError, /shut down/)
+      expect { session.logical_read(path: 'secret/data/any') }.to raise_error(IOError, /shut down/)
     end
 
     context 'with an adopted static token' do

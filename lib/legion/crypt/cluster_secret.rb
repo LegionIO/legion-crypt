@@ -42,7 +42,6 @@ module Legion
       end
 
       def from_vault
-        return nil unless Legion::Crypt.respond_to?(:get) && Legion::Crypt.respond_to?(:exist?)
         return nil unless Legion::Settings[:crypt][:vault][:read_cluster_secret]
         return nil unless Legion::Settings[:crypt][:vault][:connected]
         return nil unless Legion::Crypt.exist?(cluster_secret_vault_path)

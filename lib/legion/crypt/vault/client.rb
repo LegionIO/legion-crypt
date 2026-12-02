@@ -2,6 +2,7 @@
 
 require 'faraday'
 require 'legion/json'
+require 'legion/logging/helper'
 require 'openssl'
 require 'uri'
 
@@ -29,6 +30,8 @@ module Legion
       # connection configuration via vault_client_configure and may supply a
       # lifecycle guard (`destroyed?`) that refuses requests after shutdown.
       module Client
+        include Legion::Logging::Helper
+
         def vault_client_configure(address:, namespace: nil, timeout: 5, tls: {})
           @address = validate_address(address: address)
           @timeout = validate_timeout(timeout: timeout)
@@ -44,25 +47,13 @@ module Legion
 
         attr_reader :address, :namespace, :timeout
 
-        def logical
-          @logical ||= Logical.new(host: self)
-        end
-
-        def sys
-          @sys ||= Sys.new(host: self)
-        end
-
-        def kv(mount:, **)
-          KV.new(host: self, mount: mount)
-        end
-
         def put(path:, body:, headers: {}, **)
           request(method: :put, path: path, body: body, headers: headers, **) || {}
         end
 
-        # --- named operations (what sessions and the facade call) ---
-        # Each is a real implementation against the wire; the endpoint accessors
-        # below (logical/sys/kv) remain the documented vault_client surface.
+        # --- operations (what sessions and the facade call) ---
+        # Each is a real implementation against the wire; the logical_*/kv_*/sys_*
+        # operations are the documented vault_client surface.
 
         # Renew this host's own token. Returns the Secret; `.auth` is the new
         # grant (same token, extended TTL).
@@ -115,7 +106,44 @@ module Legion
           nil
         end
 
-        # --- endpoint accessors (documented vault_client surface) ---
+        def logical_read(path:, **)
+          Secret.decode(data: request(method: :get, path: path, nil_on_not_found: true, **))
+        end
+
+        def logical_write(path:, data:, **)
+          response = put(path: path, body: data, **)
+          log.info("Vault logical write response #{path}: #{Legion::JSON.dump(response)}")
+          Secret.decode(data: response)
+        end
+
+        def logical_delete(path:, **)
+          request(method: :delete, path: path, **)
+          true
+        end
+
+        def kv_read(mount:, path:, **)
+          response = request(method: :get, path: "#{kv_mount_name(mount)}/data/#{path}", nil_on_not_found: true, **)
+          return nil if response.nil?
+
+          Secret.decode(data: response.merge(data: response.dig(:data, :data)))
+        end
+
+        def kv_write(mount:, path:, data:, **)
+          Secret.decode(data: put(path: "#{kv_mount_name(mount)}/data/#{path}", body: { data: data }, **))
+        end
+
+        def kv_read_metadata(mount:, path:, **)
+          Secret.decode(data: request(method: :get, path: "#{kv_mount_name(mount)}/metadata/#{path}", nil_on_not_found: true, **))
+        end
+
+        def sys_renew(lease_id:, **)
+          Secret.decode(data: put(path: 'sys/leases/renew', body: { lease_id: lease_id }, **))
+        end
+
+        def sys_revoke(lease_id:, **)
+          put(path: 'sys/leases/revoke', body: { lease_id: lease_id }, **)
+          true
+        end
 
         def request(method:, path:, body: nil, headers: {}, nil_on_not_found: false, **opts)
           raise IOError, 'Vault session has been shut down' if respond_to?(:destroyed?) && destroyed?
@@ -138,82 +166,6 @@ module Legion
             previous&.close
           end
           nil
-        end
-
-        class Logical
-          def initialize(host:, **)
-            @host = host
-          end
-
-          def read(path:, **)
-            Secret.decode(data: @host.request(method: :get, path: path, nil_on_not_found: true, **))
-          end
-
-          def write(path:, data:, **)
-            Secret.decode(data: @host.put(path: path, body: data, **))
-          end
-
-          def delete(path:, **)
-            @host.request(method: :delete, path: path, **)
-            true
-          end
-        end
-
-        class Sys
-          class HealthStatus
-            def initialize(data:, **)
-              @initialized = data[:initialized]
-            end
-
-            def initialized?
-              @initialized == true
-            end
-          end
-
-          def initialize(host:, **)
-            @host = host
-          end
-
-          def health_status
-            HealthStatus.new(data: @host.request(method: :get, path: 'sys/health'))
-          end
-
-          def mounts
-            @host.request(method: :get, path: 'sys/mounts').fetch(:data)
-          end
-
-          def renew(lease_id:, **)
-            Secret.decode(data: @host.put(path: 'sys/leases/renew', body: { lease_id: lease_id }, **))
-          end
-
-          def revoke(lease_id:, **)
-            @host.put(path: 'sys/leases/revoke', body: { lease_id: lease_id }, **)
-            true
-          end
-        end
-
-        class KV
-          def initialize(host:, mount:, **)
-            @host = host
-            mount = mount.to_s
-            first = mount.index(%r{[^/]})
-            @mount = first ? mount[first..mount.rindex(%r{[^/]})] : ''
-          end
-
-          def read(path:, **)
-            response = @host.request(method: :get, path: "#{@mount}/data/#{path}", nil_on_not_found: true, **)
-            return nil if response.nil?
-
-            Secret.decode(data: response.merge(data: response.dig(:data, :data)))
-          end
-
-          def write(path:, data:, **)
-            Secret.decode(data: @host.put(path: "#{@mount}/data/#{path}", body: { data: data }, **))
-          end
-
-          def read_metadata(path:, **)
-            Secret.decode(data: @host.request(method: :get, path: "#{@mount}/metadata/#{path}", nil_on_not_found: true, **))
-          end
         end
 
         class Secret
@@ -270,6 +222,13 @@ module Legion
         end
 
         private
+
+        # The configured mount name with boundary slashes trimmed ('///team//secret///' -> 'team//secret').
+        def kv_mount_name(mount)
+          name = mount.to_s
+          first = name.index(%r{[^/]})
+          first ? name[first..name.rindex(%r{[^/]})] : ''
+        end
 
         def host_token
           respond_to?(:token) ? token : nil

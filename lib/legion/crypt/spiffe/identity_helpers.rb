@@ -76,13 +76,13 @@ module Legion
             uri = entry.sub('URI:', '')
             return Legion::Crypt::Spiffe.parse_id(uri)
           rescue InvalidSpiffeIdError => e
-            handle_exception(e, level: :debug, operation: 'crypt.spiffe.extract_spiffe_id_from_cert', san_entry: entry)
+            handle_exception(e, level: :warn, operation: 'crypt.spiffe.extract_spiffe_id_from_cert', san_entry: entry)
             next
           end
 
           nil
         rescue OpenSSL::X509::CertificateError => e
-          handle_exception(e, level: :debug, operation: 'crypt.spiffe.extract_spiffe_id_from_cert')
+          handle_exception(e, level: :warn, operation: 'crypt.spiffe.extract_spiffe_id_from_cert')
           nil
         end
 

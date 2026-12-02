@@ -19,7 +19,7 @@ module Legion
           resolved_ttl = ttl.nil? ? Legion::Settings[:crypt][:mtls][:cert_ttl] : ttl
           log.info "[mTLS] certificate issue requested common_name=#{common_name} ttl=#{resolved_ttl}"
 
-          response = Legion::Crypt.vault_client.logical.write(
+          response = Legion::Crypt.vault_client.logical_write(
             path: pki_path,
             data: { common_name: common_name, ttl: resolved_ttl, ip_sans: local_ip, alt_names: alt_names }
           )

@@ -71,7 +71,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
                       })
       end
 
-      secret = host.logical.read(path: 'database/creds/app')
+      secret = host.logical_read(path: 'database/creds/app')
       expect(secret.data).to eq(username: 'app-user', credentials: { password: 'secret-value' })
       expect(secret.lease_id).to eq('database/creds/app/lease-1')
       expect(secret.lease_duration).to eq(120)
@@ -90,7 +90,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
                       })
       end
 
-      secret = host.logical.write(path: 'auth/approle/login', data: { role_id: 'role-id', secret_id: 'secret-id' })
+      secret = host.logical_write(path: 'auth/approle/login', data: { role_id: 'role-id', secret_id: 'secret-id' })
       expect(secret.data).to be_nil
       expect(secret.auth.client_token).to eq('login-token')
       expect(secret.auth.lease_duration).to eq(300)
@@ -102,21 +102,21 @@ RSpec.describe Legion::Crypt::Vault::Client do
 
     it 'treats a missing secret as nil even when the 404 body is not JSON' do
       stubs.get('/v1/secret/missing') { [404, { 'Content-Type' => 'text/plain' }, 'not found'] }
-      expect(host.logical.read(path: 'secret/missing')).to be_nil
+      expect(host.logical_read(path: 'secret/missing')).to be_nil
     end
 
     it 'does not manufacture a secret for an empty successful response' do
       stubs.put('/v1/secret/empty') { [204, {}, ''] }
       stubs.get('/v1/secret/empty') { [200, {}, ''] }
-      expect(host.logical.write(path: 'secret/empty', data: {})).to be_nil
-      expect(host.logical.read(path: 'secret/empty')).to be_nil
+      expect(host.logical_write(path: 'secret/empty', data: {})).to be_nil
+      expect(host.logical_read(path: 'secret/empty')).to be_nil
     end
 
     it 'deletes secrets and propagates denial instead of reporting success' do
       stubs.delete('/v1/secret/old') { [204, {}, ''] }
       stubs.delete('/v1/secret/protected') { json_response(data: { errors: ['permission denied'] }, status: 403) }
-      expect(host.logical.delete(path: 'secret/old')).to be(true)
-      expect { host.logical.delete(path: 'secret/protected') }.to raise_error(Legion::Crypt::Vault::HTTPClientError)
+      expect(host.logical_delete(path: 'secret/old')).to be(true)
+      expect { host.logical_delete(path: 'secret/protected') }.to raise_error(Legion::Crypt::Vault::HTTPClientError)
     end
   end
 
@@ -127,10 +127,10 @@ RSpec.describe Legion::Crypt::Vault::Client do
         observed << env.request_headers['X-Vault-Token']
         json_response(data: { data: { value: 'ok' } })
       end
-      host.logical.read(path: 'secret/value')
+      host.logical_read(path: 'secret/value')
       host.request(method: :get, path: 'secret/value', token: 'explicit-token')
       host.token = nil
-      host.logical.read(path: 'secret/value')
+      host.logical_read(path: 'secret/value')
 
       expect(observed).to eq(['initial-token', 'explicit-token', nil])
       expect(connections.size).to eq(1)
@@ -167,7 +167,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
         expect(env.url.fragment).to be_nil
         json_response(data: { data: { found: true } })
       end
-      expect(host.logical.read(path: 'secret/team space/../100%?x#frag').data).to eq(found: true)
+      expect(host.logical_read(path: 'secret/team space/../100%?x#frag').data).to eq(found: true)
     end
 
     it 'never sends Vault credentials to a host supplied as a logical path' do
@@ -176,12 +176,12 @@ RSpec.describe Legion::Crypt::Vault::Client do
         expect(env.url.scheme).to eq('https')
         json_response(data: { data: { found: true } })
       end
-      expect(host.logical.read(path: 'https://attacker.invalid/secret').data).to eq(found: true)
+      expect(host.logical_read(path: 'https://attacker.invalid/secret').data).to eq(found: true)
     end
 
     it 'distinguishes a mount named v1 from an absolute API prefix' do
       stubs.get('/v1/v1/data/entry') { json_response(data: { data: { data: { value: 'versioned' } } }) }
-      expect(host.kv(mount: 'v1').read(path: 'entry').data).to eq(value: 'versioned')
+      expect(host.kv_read(mount: 'v1', path: 'entry').data).to eq(value: 'versioned')
     end
 
     it 'rejects credentials embedded in a configured address without putting them in the error message' do
@@ -199,7 +199,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
                         auth: { client_token: 'kv-token', policies: ['application'] }
                       })
       end
-      secret = host.kv(mount: '/team/secret/').read(path: 'application/config')
+      secret = host.kv_read(mount: '/team/secret/', path: 'application/config')
       expect(secret.data).to eq(database: { password: 'kv-password' })
       expect(secret.lease_id).to eq('kv-lease')
       expect(secret.lease_duration).to eq(30)
@@ -211,7 +211,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
       stubs.get('/v1/t%C3%ABam//secret/data/application') do
         json_response(data: { data: { data: { value: 'found' } } })
       end
-      expect(host.kv(mount: '///tëam//secret///').read(path: 'application').data).to eq(value: 'found')
+      expect(host.kv_read(mount: '///tëam//secret///', path: 'application').data).to eq(value: 'found')
     end
 
     it 'writes the KV envelope with PUT and reads metadata without unwrapping it' do
@@ -222,19 +222,17 @@ RSpec.describe Legion::Crypt::Vault::Client do
       stubs.get('/v1/secret/metadata/application/config') do
         json_response(data: { data: { current_version: 4, custom_metadata: { owner: 'operations' } } })
       end
-      kv = host.kv(mount: 'secret')
-      expect(kv.write(path: 'application/config', data: { enabled: true }).data).to eq(version: 4)
-      expect(kv.read_metadata(path: 'application/config').data).to eq(current_version: 4, custom_metadata: { owner: 'operations' })
+      expect(host.kv_write(mount: 'secret', path: 'application/config', data: { enabled: true }).data).to eq(version: 4)
+      expect(host.kv_read_metadata(mount: 'secret', path: 'application/config').data).to eq(current_version: 4, custom_metadata: { owner: 'operations' })
     end
 
     it 'returns nil for missing KV values and metadata but does not hide access denial' do
       stubs.get('/v1/secret/data/missing') { [404, {}, ''] }
       stubs.get('/v1/secret/metadata/missing') { [404, {}, ''] }
       stubs.get('/v1/secret/data/protected') { json_response(data: { errors: ['denied'] }, status: 403) }
-      kv = host.kv(mount: 'secret')
-      expect(kv.read(path: 'missing')).to be_nil
-      expect(kv.read_metadata(path: 'missing')).to be_nil
-      expect { kv.read(path: 'protected') }.to raise_error(Legion::Crypt::Vault::HTTPClientError)
+      expect(host.kv_read(mount: 'secret', path: 'missing')).to be_nil
+      expect(host.kv_read_metadata(mount: 'secret', path: 'missing')).to be_nil
+      expect { host.kv_read(mount: 'secret', path: 'protected') }.to raise_error(Legion::Crypt::Vault::HTTPClientError)
     end
   end
 
@@ -242,8 +240,8 @@ RSpec.describe Legion::Crypt::Vault::Client do
     it 'reads initialized health and symbol-keyed mounts' do
       stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
       stubs.get('/v1/sys/mounts') { json_response(data: { data: { 'secret/': { type: 'kv', options: { version: '2' } } } }) }
-      expect(host.sys.health_status).to be_initialized
-      expect(host.sys.mounts).to eq('secret/': { type: 'kv', options: { version: '2' } })
+      expect(host.health_initialized?).to be(true)
+      expect(host.mounts).to eq('secret/': { type: 'kv', options: { version: '2' } })
     end
 
     it 'renews and revokes the exact lease ID in JSON rather than placing it in the URL' do
@@ -256,11 +254,11 @@ RSpec.describe Legion::Crypt::Vault::Client do
         expect(Legion::JSON.load(env.body)).to eq(lease_id: lease_id)
         [204, {}, '']
       end
-      renewed = host.sys.renew(lease_id: lease_id)
+      renewed = host.sys_renew(lease_id: lease_id)
       expect(renewed.lease_id).to eq(lease_id)
       expect(renewed.lease_duration).to eq(600)
       expect(renewed).to be_renewable
-      expect(host.sys.revoke(lease_id: lease_id)).to be(true)
+      expect(host.sys_revoke(lease_id: lease_id)).to be(true)
     end
 
     it 'renews and revokes the current token with empty JSON objects' do
@@ -290,7 +288,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
   describe 'HTTP and transport failures' do
     it 'exposes HTTP status, address, and Vault error messages to permission handlers' do
       stubs.get('/v1/secret/denied') { json_response(data: { errors: ['permission denied', 'policy required'] }, status: 403) }
-      expect { host.logical.read(path: 'secret/denied') }.to raise_error(Legion::Crypt::Vault::HTTPClientError) do |error|
+      expect { host.logical_read(path: 'secret/denied') }.to raise_error(Legion::Crypt::Vault::HTTPClientError) do |error|
         expect(error.code).to eq(403)
         expect(error.address).to eq(address)
         expect(error.errors).to eq(['permission denied', 'policy required'])
@@ -300,7 +298,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
 
     it 'keeps standby status recognizable even without a JSON error envelope' do
       stubs.get('/v1/sys/health') { json_response(data: { initialized: true, standby: true }, status: 429) }
-      expect { host.sys.health_status }.to raise_error(Legion::Crypt::Vault::HTTPClientError) do |error|
+      expect { host.request(method: :get, path: 'sys/health') }.to raise_error(Legion::Crypt::Vault::HTTPClientError) do |error|
         expect(error.code).to eq(429)
         expect(error.message).to include('429')
       end
@@ -313,7 +311,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
 
     it 'classifies proxy HTML failures as server errors, not JSON parse errors' do
       stubs.get('/v1/sys/health') { [503, { 'Content-Type' => 'text/html' }, '<html>service unavailable</html>'] }
-      expect { host.sys.health_status }.to raise_error(Legion::Crypt::Vault::HTTPServerError) do |error|
+      expect { host.health_initialized? }.to raise_error(Legion::Crypt::Vault::HTTPServerError) do |error|
         expect(error.code).to eq(503)
         expect(error.message).to include('503', 'service unavailable')
       end
@@ -329,7 +327,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
 
     it 'does not follow redirects and forward Vault credentials to another origin' do
       stubs.get('/v1/secret/redirect') { [302, { 'Location' => 'https://attacker.invalid/secret' }, ''] }
-      expect { host.logical.read(path: 'secret/redirect') }.to raise_error(Legion::Crypt::Vault::HTTPError) do |error|
+      expect { host.logical_read(path: 'secret/redirect') }.to raise_error(Legion::Crypt::Vault::HTTPError) do |error|
         expect(error.code).to eq(302)
       end
       expect(connections.size).to eq(1)
@@ -338,8 +336,8 @@ RSpec.describe Legion::Crypt::Vault::Client do
     it 'surfaces malformed successful responses and transport timeouts rather than returning empty secrets' do
       stubs.get('/v1/secret/invalid') { [200, {}, 'not JSON'] }
       stubs.get('/v1/secret/slow') { raise Faraday::TimeoutError, 'request timed out' }
-      expect { host.logical.read(path: 'secret/invalid') }.to raise_error(Legion::JSON::ParseError)
-      expect { host.logical.read(path: 'secret/slow') }.to raise_error(Faraday::TimeoutError)
+      expect { host.logical_read(path: 'secret/invalid') }.to raise_error(Legion::JSON::ParseError)
+      expect { host.logical_read(path: 'secret/slow') }.to raise_error(Faraday::TimeoutError)
     end
   end
 
@@ -353,7 +351,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
         observed << [env.url.host, env.ssl.verify, env.request.open_timeout, env.request.read_timeout, env.request.write_timeout]
         json_response(data: { data: { value: 'ok' } })
       end
-      host.logical.read(path: 'secret/value')
+      host.logical_read(path: 'secret/value')
       expect(observed).to eq([['vault.example', true, 5, 5, 5]])
     end
 
@@ -364,7 +362,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
         json_response(data: { data: { value: 'ok' } })
       end
       relaxed = VaultClientHost.new(address: address, timeout: 2, tls: { verify: 'none' })
-      relaxed.logical.read(path: 'secret/value')
+      relaxed.logical_read(path: 'secret/value')
       expect(observed).to eq([[false, 2, 2, 2]])
     end
 
@@ -380,7 +378,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
       mtls = VaultClientHost.new(address: address,
                                  tls:     { verify: 'mutual', ca: certificate.to_pem,
                                         cert: certificate.to_pem, key: private_key.to_pem })
-      mtls.sys.health_status
+      mtls.health_initialized?
       expect(observed).to eq([[true, true, private_key.public_key.to_der]])
     end
 
@@ -400,7 +398,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
           pathed = VaultClientHost.new(address: address,
                                        tls:     { verify: 'mutual', ca: cert_file.path,
                                               cert: cert_file.path, key: key_file.path })
-          expect(pathed.sys.health_status).to be_initialized
+          expect(pathed.health_initialized?).to be(true)
         end
       end
     end
@@ -413,7 +411,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
         json_response(data: { initialized: true })
       end
       identity = VaultClientHost.new(address: address, tls: { verify: 'mutual', cert: certificate, key: private_key })
-      expect(identity.sys.health_status).to be_initialized
+      expect(identity.health_initialized?).to be(true)
     end
 
     it 'honors explicitly disabled TLS verification' do
@@ -422,7 +420,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
         json_response(data: { initialized: true })
       end
       plain = VaultClientHost.new(address: address, tls: { verify: 'none' })
-      expect(plain.sys.health_status).to be_initialized
+      expect(plain.health_initialized?).to be(true)
     end
 
     it 'rejects unbounded and non-positive timeouts instead of silently disabling transport deadlines' do
@@ -430,14 +428,13 @@ RSpec.describe Legion::Crypt::Vault::Client do
       expect { VaultClientHost.new(address: address, timeout: 0) }.to raise_error(ArgumentError, /positive/)
     end
 
-    it 'prevents retained endpoint objects from reconnecting after the host is destroyed' do
+    it 'refuses requests after the connection is shut down and the host is destroyed' do
       stubs.get('/v1/secret/value') { json_response(data: { data: { value: 'ok' } }) }
-      logical = host.logical
-      logical.read(path: 'secret/value')
+      host.logical_read(path: 'secret/value')
       host.vault_client_shutdown
       host.destroyed = true
 
-      expect { logical.read(path: 'secret/value') }.to raise_error(IOError, /shut down/)
+      expect { host.logical_read(path: 'secret/value') }.to raise_error(IOError, /shut down/)
       expect { host.put(path: 'auth/token/revoke-self', body: '{}') }.to raise_error(IOError, /shut down/)
       expect(connections.size).to eq(1)
       expect(connections.first).to have_received(:close).once
@@ -445,7 +442,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
 
     it 'does not create a connection when the host is already destroyed' do
       host.destroyed = true
-      expect { host.sys.health_status }.to raise_error(IOError, /shut down/)
+      expect { host.health_initialized? }.to raise_error(IOError, /shut down/)
       expect(connections).to be_empty
     end
   end

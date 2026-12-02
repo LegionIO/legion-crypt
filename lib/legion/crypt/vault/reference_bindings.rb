@@ -163,7 +163,7 @@ module Legion
               reference[:binding][:value] = target[key]
             end
             publish&.call(proposal)
-            return unless defined?(Legion::Settings) && Legion::Settings.respond_to?(:loader) && Legion::Settings.loader&.settings.equal?(settings)
+            return unless Legion::Settings.loader&.settings.equal?(settings)
 
             proposal[:references].each { |reference| @ref_bindings[reference[:path]][:settings] = nil }
           end
@@ -224,7 +224,7 @@ module Legion
             return unless path.is_a?(Array) && !path.empty?
 
             target = settings
-            target ||= Legion::Settings.loader&.settings if defined?(Legion::Settings) && Legion::Settings.respond_to?(:loader)
+            target ||= Legion::Settings.loader&.settings
             path.each_with_index do |segment, index|
               return nil unless valid_setting_key?(container: target, key: segment)
               return target.frozen? ? nil : [target, segment] if index == path.length - 1

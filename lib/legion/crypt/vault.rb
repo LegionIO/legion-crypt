@@ -70,7 +70,7 @@ module Legion
         # LDAP/JWT clusters wait for an explicit login. Returns false when Vault is
         # disabled or Crypt is stopping.
         def start(mode: nil, **)
-          return false if Legion::Crypt.respond_to?(:stopping) && Legion::Crypt.stopping
+          return false if Legion::Crypt.stopping
           return false unless Legion::Settings[:crypt][:vault][:enabled]
 
           default = Legion::Crypt.default_cluster_name
@@ -412,7 +412,7 @@ module Legion
 
         # Compatibility delegate for mTLS/entity helpers: the active session IS the
         # Vault HTTP endpoint (it includes Vault::Client), so callers get
-        # `.logical`/`.kv`/`.sys`/`.token` directly from it.
+        # `.logical_read`/`.kv_read`/`.sys_renew`/`.token` directly from it.
         def vault_client(cluster_name = nil)
           active_session(cluster_name: cluster_name)
         end
@@ -422,7 +422,7 @@ module Legion
         def read(path, type = nil, cluster_name: nil)
           session = route_session(cluster_name:)
           full_path = type.nil? || type.to_s.empty? ? path : "#{type}/#{path}"
-          lease = session.logical.read(path: full_path)
+          lease = session.logical_read(path: full_path)
           return if lease.nil?
 
           lease.data && unwrap_kv_v2(lease.data, full_path)
@@ -433,7 +433,7 @@ module Legion
 
         def get(path, cluster_name: nil)
           session = route_session(cluster_name:)
-          result = session.kv(mount: Legion::Settings[:crypt][:vault][:kv_path]).read(path: path)
+          result = session.kv_read(mount: Legion::Settings[:crypt][:vault][:kv_path], path: path)
           return if result.nil?
 
           result.data
@@ -444,7 +444,7 @@ module Legion
 
         def write(path, cluster_name: nil, **hash)
           session = route_session(cluster_name:)
-          session.kv(mount: Legion::Settings[:crypt][:vault][:kv_path]).write(path: path, data: hash)
+          session.kv_write(mount: Legion::Settings[:crypt][:vault][:kv_path], path: path, data: hash)
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.vault.write', path: path)
           raise
@@ -452,7 +452,7 @@ module Legion
 
         def delete(path, cluster_name: nil)
           session = route_session(cluster_name:)
-          session.logical.delete(path: path)
+          session.logical_delete(path: path)
           { success: true, path: path }
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'crypt.vault.delete', path: path)
@@ -461,7 +461,7 @@ module Legion
 
         def exist?(path, cluster_name: nil)
           session = route_session(cluster_name:)
-          !session.kv(mount: Legion::Settings[:crypt][:vault][:kv_path]).read_metadata(path: path).nil?
+          !session.kv_read_metadata(mount: Legion::Settings[:crypt][:vault][:kv_path], path: path).nil?
         end
 
         def vault_healthy?(**)
@@ -543,6 +543,9 @@ module Legion
                                         generation: current[:generation] + 1).freeze
             current[:active]
           end
+          # Direct install into the ACTIVE slot (no candidate staging): the
+          # replacement's role is :active from its first maintenance tick.
+          session.activated
           publish_grant_state(cluster_name: cluster_name, session: session)
           session.start(switch_consumers: default_cluster)
           rejected = default_cluster && old_active && session.any_consumer_on_previous?
@@ -627,6 +630,9 @@ module Legion
 
             slots[name] = record.merge(active: session, generation: record[:generation] + 1).freeze
           end
+          # The session holds the ACTIVE slot: its role is :active from the first
+          # maintenance tick (rotation and token-dead recovery live in that branch).
+          session.activated
           publish_grant_state(cluster_name: cluster_name, session: session)
           # Record-only start: boot consumers read their credentials from settings
           # at their own setup (the resolver resolves lease:// against this

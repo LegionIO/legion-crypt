@@ -166,7 +166,7 @@ module Legion
         bindings.register_ref(:rabbitmq, :username, %i[transport connection user])
         bindings.register_ref(:rabbitmq, :password, %i[transport connection password])
 
-        response = Legion::Crypt::Vault::Operation.with_timeout { session.logical.read(path: 'rabbitmq/creds/legionio-bootstrap') }
+        response = Legion::Crypt::Vault::Operation.with_timeout { session.logical_read(path: 'rabbitmq/creds/legionio-bootstrap') }
         return unless response&.data
 
         username = response.data[:username] || response.data['username']

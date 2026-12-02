@@ -39,8 +39,7 @@ module Legion
           log.debug 'Ed25519 verify success'
           true
         rescue ::Ed25519::VerifyError => e
-          handle_exception(e, level: :debug, operation: 'crypt.ed25519.verify.signature_mismatch')
-          log.warn 'Ed25519 signature verification failed'
+          handle_exception(e, level: :warn, operation: 'crypt.ed25519.verify.signature_mismatch')
           false
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.ed25519.verify')
@@ -49,16 +48,12 @@ module Legion
 
         def store_keypair(agent_id:, keypair: nil)
           keypair ||= generate_keypair
-          if Legion::Crypt.respond_to?(:write)
-            log.info "Ed25519 storing keypair for agent #{agent_id}"
-            Legion::Crypt.write(
-              vault_key_path(agent_id),
-              private_key: keypair[:private_key].unpack1('H*'),
-              public_key:  keypair[:public_key_hex]
-            )
-          else
-            log.warn "Ed25519 keypair generated for agent #{agent_id} but Vault is unavailable"
-          end
+          log.info "Ed25519 storing keypair for agent #{agent_id}"
+          Legion::Crypt.write(
+            vault_key_path(agent_id),
+            private_key: keypair[:private_key].unpack1('H*'),
+            public_key:  keypair[:public_key_hex]
+          )
           keypair
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.ed25519.store_keypair', agent_id: agent_id)
@@ -67,8 +62,6 @@ module Legion
 
         def load_private_key(agent_id:)
           log.debug "Ed25519 loading private key for agent #{agent_id}"
-          return nil unless Legion::Crypt.respond_to?(:get)
-
           data = Legion::Crypt.get(vault_key_path(agent_id))
           if data&.dig(:private_key)
             log.info "Ed25519 private key loaded for agent #{agent_id}"
@@ -89,13 +82,13 @@ module Legion
         end
 
         def normalize_kv_path(path)
-          kv_path = Legion::Settings.dig(:crypt, :vault, :kv_path)
-          return path if kv_path.nil? || kv_path.empty?
+          kv_path = Legion::Settings[:crypt][:vault][:kv_path]
+          return path if kv_path.to_s.empty?
 
           normalized = path.sub(%r{\Asecret/data/#{Regexp.escape(kv_path)}/}, '')
           normalized.sub(%r{\A#{Regexp.escape(kv_path)}/}, '')
         rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'crypt.ed25519.normalize_kv_path')
+          handle_exception(e, level: :warn, operation: 'crypt.ed25519.normalize_kv_path')
           path
         end
       end

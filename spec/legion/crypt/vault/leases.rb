@@ -5,13 +5,25 @@ require 'legion/crypt/vault/leases'
 
 # A minimal host that mixes in the Leases module, standing in for a Vault::Session.
 # The module is mixed into its host (the Session) and calls host-provided methods
-# (logical, sys, monotonic_now, lifecycle_current?, handle_exception, log); this host
-# supplies those plus the lease-state ivars the module operates on.
+# (logical_read, sys_renew, sys_revoke, monotonic_now, lifecycle_current?, handle_exception,
+# log); this host supplies those plus the lease-state ivars the module operates on.
 class LeasesModuleHost
   include Legion::Crypt::Vault::Leases
   include Legion::Logging::Helper
 
   attr_reader :logical, :sys
+
+  def logical_read(path:, **)
+    logical.read(path: path, **)
+  end
+
+  def sys_renew(lease_id:, **)
+    sys.renew(lease_id: lease_id, **)
+  end
+
+  def sys_revoke(lease_id:, **)
+    sys.revoke(lease_id: lease_id, **)
+  end
 
   def initialize(logical:, sys:, lease_defs: {})
     @logical = logical

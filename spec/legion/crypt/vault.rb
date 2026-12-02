@@ -291,6 +291,48 @@ RSpec.describe Legion::Crypt::Vault do
       expect(described_class.get('mypath')).to eq(value: 'legacy')
     end
   end
+
+  describe 'token death recovery' do
+    def recovery_grant(token)
+      Legion::Crypt::Vault::Client::Auth.new(data: { client_token: token, lease_duration: 3600, renewable: true,
+                                                     metadata: { username: 'recovery@example.com' } })
+    end
+
+    let(:strategy) do
+      dbl = double('auth strategy')
+      allow(dbl).to receive(:authenticate)
+        .and_return(recovery_grant('recovery-old-token'), recovery_grant('recovery-new-token'))
+      dbl
+    end
+
+    before do
+      stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
+      stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+      stubs.put('/v1/auth/token/revoke-self') { json_response }
+      Legion::Settings[:crypt][:vault][:default] = :primary
+      Legion::Settings[:crypt][:vault][:clusters][:primary] = {
+        protocol: 'http', address: 'http://vault-primary.example:8200', port: 8200, token: nil, auth_method: 'kerberos'
+      }
+      allow(Legion::Crypt::Vault::Auth::Kerberos).to receive(:new).and_return(strategy)
+    end
+
+    it 'boots the kerberos session in the active role and mints a candidate successor when its token dies' do
+      described_class.start
+      active = described_class.active_session(cluster_name: :primary)
+      expect(active.token).to eq('recovery-old-token')
+      # Boot installs into the active slot: the session's role is :active, where
+      # rotation and token-dead recovery live.
+      expect(active.send(:role)).to eq(:active)
+
+      active.send(:mark_token_rejected)
+
+      active.send(:next_step).call
+
+      candidate = described_class.candidate_session(cluster_name: :primary)
+      expect(candidate).not_to be_nil
+      expect(candidate.token).to eq('recovery-new-token')
+    end
+  end
 end
 
 RSpec.describe Legion::Crypt, 'configured KV mounts' do

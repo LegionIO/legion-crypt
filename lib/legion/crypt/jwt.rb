@@ -2,6 +2,7 @@
 
 require 'jwt'
 require 'securerandom'
+require 'legion/json'
 require 'legion/logging/helper'
 require 'legion/crypt/jwks_client'
 
@@ -108,8 +109,8 @@ module Legion
 
       def self.verify_with_jwks(token, jwks_url:, **opts)
         header = decode_header(token)
-        kid = header['kid']
-        algorithm = header['alg']
+        kid = header[:kid]
+        algorithm = header[:alg]
 
         raise InvalidTokenError, 'token header missing or invalid kid' unless kid.is_a?(String) && !kid.empty?
         raise InvalidTokenError, 'unsupported token algorithm' unless SUPPORTED_ALGORITHMS.include?(algorithm)
@@ -163,11 +164,11 @@ module Legion
         raise DecodeError, 'invalid token format' unless parts.size == 3
 
         header_json = Base64.urlsafe_decode64(parts[0])
-        header = ::JSON.parse(header_json)
+        header = Legion::JSON.load(header_json)
         raise DecodeError, 'JWT header must be an object' unless header.is_a?(Hash)
 
         header
-      rescue ::JSON::ParserError, ArgumentError => e
+      rescue Legion::JSON::ParseError, ArgumentError => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.decode_header')
         raise DecodeError, "failed to decode token header: #{e.message}"
       rescue StandardError => e

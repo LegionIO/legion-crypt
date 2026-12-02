@@ -473,7 +473,7 @@ RSpec.describe Legion::Crypt do
     it 'propagates programming errors without installing bootstrap credentials' do
       session = boot_default_session
       failure = NoMethodError.new('invalid credential acquisition call')
-      allow(session.logical).to receive(:read).and_raise(failure)
+      allow(session).to receive(:logical_read).and_raise(failure)
 
       expect { described_class.fetch_bootstrap_rmq_creds }.to(raise_error { |error| expect(error).to equal(failure) })
       expect(Legion::Settings[:transport][:connection][:user]).not_to eq('bootstrap_user')
@@ -507,7 +507,7 @@ RSpec.describe Legion::Crypt do
 
       it 'writes username to transport connection settings from string key' do
         session = Legion::Crypt::Vault.active_session(cluster_name: nil)
-        allow(session.logical).to receive(:read).and_return(string_keyed_bootstrap)
+        allow(session).to receive(:logical_read).and_return(string_keyed_bootstrap)
 
         described_class.fetch_bootstrap_rmq_creds
 
@@ -516,7 +516,7 @@ RSpec.describe Legion::Crypt do
 
       it 'writes password to transport connection settings from string key' do
         session = Legion::Crypt::Vault.active_session(cluster_name: nil)
-        allow(session.logical).to receive(:read).and_return(string_keyed_bootstrap)
+        allow(session).to receive(:logical_read).and_return(string_keyed_bootstrap)
 
         described_class.fetch_bootstrap_rmq_creds
 
@@ -638,7 +638,7 @@ RSpec.describe Legion::Crypt do
     it 'installs string-keyed candidate credentials through the same transaction' do
       boot_with_bootstrap
       session = Legion::Crypt::Vault.active_session(cluster_name: nil)
-      allow(session.logical).to receive(:read).and_return(
+      allow(session).to receive(:logical_read).and_return(
         double('Secret', data: { 'username' => 'identity_user_str', 'password' => 'identity_pass_str' },
                       lease_id: 'rabbitmq/creds/legionio-infra/str456', lease_duration: 604_800,
                       renewable?: true)
@@ -786,7 +786,7 @@ RSpec.describe Legion::Crypt do
 
     it 'clears bootstrap tracking after a handled timeout so the lease can expire naturally' do
       session = bootstrap_session
-      allow(session.sys).to receive(:revoke).and_raise(Timeout::Error)
+      allow(session).to receive(:sys_revoke).and_raise(Timeout::Error)
 
       described_class.revoke_bootstrap_lease
 

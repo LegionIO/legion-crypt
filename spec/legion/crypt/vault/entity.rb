@@ -66,7 +66,7 @@ RSpec.describe Legion::Crypt::Vault::Entity do
 
     it 'returns an existing entity without issuing a creation request' do
       stubs.get("/v1/identity/entity/name/legion-#{canonical_name}") { [200, {}, entity_body] }
-      expect(client.logical).not_to receive(:write)
+      expect(client).not_to receive(:logical_write)
 
       expect(described_class.ensure_entity(principal_id: principal_id, canonical_name: canonical_name)).to eq(entity_id)
     end

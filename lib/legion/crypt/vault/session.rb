@@ -27,6 +27,10 @@ module Legion
         MINT_BACKOFF_INITIAL = 30
         MINT_BACKOFF_MAX = 600
         RENEWAL_CHECK_INTERVAL = 5
+        # A renewal that does not push the expiry beyond the previous one by more
+        # than this much (seconds) means Vault refused to extend the token — it is
+        # at its effective maximum and the replacement handoff must start now.
+        RENEWAL_EXTENSION_EPSILON = 5
         MINIMUM_WAIT = 0.01
         SWITCH_RETRY_MAX = 30
         # How early the successor handoff begins before the token's hard deadline.
@@ -102,6 +106,7 @@ module Legion
           @promotion_requested = false
           @renew_backoff = MINT_BACKOFF_INITIAL
           @next_renew_attempt = 0
+          @renewal_capped = false
           @rotation_budget = 0
         end
 
@@ -382,26 +387,21 @@ module Legion
         # max_lease_ttl (sys/mounts), or the attached policies' max_ttl
         # (sys/policies/acl/:name) — taking the minimum. When nothing is capped,
         # the effective maximum is Vault's documented system default (32 days).
+        # The rotation maximum is what Vault tells us about THIS token, not config
+        # probes against sys/mounts or sys/policies (extra calls the token usually
+        # cannot make, and a guess at best): the explicit max from the lookup we
+        # already fetched, or Vault's documented system default. The real ceiling
+        # is observed at runtime — a renewal that stops extending the expiry, or
+        # the live expiry entering the rotation budget, starts the handoff.
         def finalize_rotation_max(lookup)
           max =
             if @renewable
-              [explicit_max_from(lookup), issuing_mount_max_ttl(lookup), *attached_policy_max_ttls].compact.min ||
-                SYSTEM_MAX_LEASE_TTL
+              explicit_max_from(lookup) || SYSTEM_MAX_LEASE_TTL
             else
               @lease_duration
             end
           max = max.to_f
           max = nil unless max.positive?
-
-          # TEMP — rotation test hook. LEGION_CRYPT_TEST_TOKEN_MAX_TTL=<seconds>
-          # overrides the derived maximum so a full rotation cycle is observable
-          # (600 = 10m: successor mint at ~7.5m, deadline/promote at 10m, and the
-          # successor runs the same 10m clock while the var stays set). Remove
-          # after rotation testing.
-          if (override = ::ENV['LEGION_CRYPT_TEST_TOKEN_MAX_TTL'].to_i).positive?
-            max = override.to_f
-            log.warn "TEMP rotation test hook active: token max TTL forced to #{max.to_i}s (LEGION_CRYPT_TEST_TOKEN_MAX_TTL)"
-          end
 
           @state_mutex.synchronize do
             @token_max_ttl = max
@@ -412,32 +412,6 @@ module Legion
         def explicit_max_from(lookup)
           value = lookup.is_a?(Hash) ? lookup[:explicit_max_ttl].to_i : 0
           value.positive? ? value : nil
-        end
-
-        # The issuing mount's max_lease_ttl (seconds), from the token's lookup-self
-        # `path`. Best-effort: a token without sys read capability contributes nil.
-        def issuing_mount_max_ttl(lookup)
-          path = lookup.is_a?(Hash) ? lookup[:path] : nil
-          return nil unless path.is_a?(String) && !path.empty?
-
-          mount = mounts[path]
-          options = mount.is_a?(Hash) ? mount[:options] : nil
-          return nil unless options.is_a?(Hash)
-
-          ns = options[:max_lease_ttl].to_i
-          ns.positive? ? ns / 1_000_000_000 : nil
-        rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'crypt.vault_session.mount_max_ttl', cluster_name: label)
-          nil
-        end
-
-        # Max TTLs (seconds) imposed by the token's attached policies. Best-effort:
-        # unreadable or uncapped policies contribute nothing.
-        def attached_policy_max_ttls
-          policies = @grant&.policies
-          return [] unless policies.is_a?(Array)
-
-          policies.filter_map { |name| policy_max_ttl(name.to_s) }
         end
 
         def cluster_config
@@ -468,7 +442,7 @@ module Legion
         end
 
         def crypt_stopping?
-          Legion::Crypt.respond_to?(:stopping) && Legion::Crypt.stopping
+          Legion::Crypt.stopping
         end
 
         # Held by the caller or not: safe either way (single read of flags).
@@ -515,7 +489,7 @@ module Legion
         def role_action
           case role
           when :active
-            if handoff_due? && !@successor_requested && !@rotation_unavailable
+            if (handoff_due? || reauth_due?) && !@successor_requested && !@rotation_unavailable
               -> { request_successor }
             elsif deadline_reached? && !@promotion_requested
               -> { request_promotion }
@@ -553,10 +527,17 @@ module Legion
           raise 'Vault token renewal returned a different token' unless renewed.client_token == previous_token
 
           @state_mutex.synchronize do
+            previous_expires = @expires_at
             @grant = renewed
             @lease_duration = renewed.lease_duration.to_f
             @renewable = renewed.renewable?
             @expires_at = Time.now + @lease_duration if @lease_duration.positive?
+            # Vault's documented behavior: renewals stop extending the expiry once
+            # the token reaches its effective maximum. A grant that does not push
+            # the deadline out is the signal to start the replacement handoff —
+            # before the token expires, not after it dies.
+            @renewal_capped = true if previous_expires && @expires_at &&
+                                      (@expires_at - previous_expires) <= RENEWAL_EXTENSION_EPSILON
             @rejected = false
             @renew_backoff = MINT_BACKOFF_INITIAL
             @next_renew_attempt = 0
@@ -589,11 +570,31 @@ module Legion
 
         # --- successor (this session as A) ---
 
+        # The replacement handoff starts BEFORE the token expires, when any of:
+        # - the planned rotation point (startup-derived maximum) is reached,
+        # - Vault stopped extending the expiry on renewal (effective maximum hit),
+        # - the LIVE expiry is within the rotation budget (renewals are no longer
+        #   holding the deadline out — the startup maximum may be days stale).
         def handoff_due?
           @state_mutex.synchronize do
-            @token_max_ttl && reauthable? &&
-              monotonic_now >= (@issued_monotonic + @token_max_ttl - @rotation_budget) &&
-              monotonic_now >= @next_mint_attempt
+            return false unless reauthable? && monotonic_now >= @next_mint_attempt
+
+            planned = @token_max_ttl &&
+                      monotonic_now >= (@issued_monotonic + @token_max_ttl - @rotation_budget)
+            near_expiry = @expires_at && (@expires_at - Time.now) <= @rotation_budget
+            planned || @renewal_capped || near_expiry
+          end
+        end
+
+        # A reauthable (Kerberos) token that is ALREADY dead — terminal renewal
+        # rejection or expired: renewal is off and the planned-rotation trigger is
+        # days out. Mint the replacement now; the TGT is the only path back to a
+        # live token. Non-reauthable grants (LDAP/JWT/static) never get a
+        # successor — an explicit login is the only recovery, per plan.
+        def reauth_due?
+          @state_mutex.synchronize do
+            dead = @rejected || (@expires_at && @expires_at <= Time.now)
+            reauthable? && dead && monotonic_now >= @next_mint_attempt
           end
         end
 

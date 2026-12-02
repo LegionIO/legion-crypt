@@ -21,6 +21,8 @@ module Legion
       # retain both lease sets; they are never resolved by revoking a credential a
       # consumer may hold.
       module Leases
+        include Legion::Logging::Helper
+
         RENEWAL_CHECK_INTERVAL = 5
         MINIMUM_SLEEP = 0.01
         MAX_RETRY_DELAY = 60
@@ -389,7 +391,7 @@ module Legion
 
             raise 'Lease cannot be renewed without an ID' if lease[:lease_id].to_s.empty?
 
-            response = sys.renew(lease_id: lease[:lease_id])
+            response = sys_renew(lease_id: lease[:lease_id])
             raise 'Lease renewal did not return a positive TTL' unless response&.lease_duration&.positive?
 
             apply_renewed_lease(name:, lease:, response:)
@@ -444,7 +446,7 @@ module Legion
             return false unless lifecycle_current?
             return false unless lease_operation_current?(name: name, pending: pending, lease: lease)
 
-            response = logical.read(path: path)
+            response = logical_read(path: path)
             raise "Vault returned no lease for #{name}" unless response
 
             install_lease(name: name, path: path, response: response)
@@ -531,7 +533,7 @@ module Legion
           end
           return :skipped unless entry
 
-          Legion::Crypt::Vault::Operation.with_timeout(deadline: deadline) { sys.revoke(lease_id: entry[:lease_id]) }
+          Legion::Crypt::Vault::Operation.with_timeout(deadline: deadline) { sys_revoke(lease_id: entry[:lease_id]) }
           @state_mutex.synchronize { @owned_leases.delete(key) if @owned_leases[key].equal?(entry) }
           :revoked
         rescue Legion::Crypt::Vault::HTTPClientError => e
@@ -624,7 +626,7 @@ module Legion
         end
 
         def read_dynamic_lease(path:)
-          Legion::Crypt::Vault::Operation.with_timeout { logical.read(path: path) }
+          Legion::Crypt::Vault::Operation.with_timeout { logical_read(path: path) }
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'crypt.vault_leases.read_dynamic_lease', path: path)
           nil

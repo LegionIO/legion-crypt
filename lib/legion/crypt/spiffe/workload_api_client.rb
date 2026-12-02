@@ -90,7 +90,7 @@ module Legion
             true
           end
         rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'crypt.spiffe.workload_api_client.available',
+          handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.available',
                            socket_path: @socket_path)
           false
         end
@@ -125,7 +125,7 @@ module Legion
         def close_workload_api_socket(sock, method_path)
           sock.close
         rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'crypt.spiffe.workload_api_client.close_socket',
+          handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.close_socket',
                            method_path: method_path, socket_path: @socket_path)
           nil
         end
@@ -419,16 +419,13 @@ module Legion
           result  = 0
           shift   = 0
           current = start
-          loop do
-            byte = bytes.getbyte(current)
-            return [result, 0] if byte.nil?
-
+          while (byte = bytes.getbyte(current))
             current += 1
             result  |= (byte & 0x7F) << shift
             shift   += 7
-            break unless (byte & 0x80).nonzero?
+            break if byte.nobits?(0x80)
           end
-          [result, current - start]
+          byte.nil? ? [result, 0] : [result, current - start]
         end
 
         # Extract the `exp` claim from the JWT payload without verifying the signature.
@@ -440,13 +437,13 @@ module Legion
           claims = begin
             Legion::JSON.parse(payload_json)
           rescue StandardError => e
-            handle_exception(e, level: :debug, operation: 'crypt.spiffe.workload_api_client.extract_jwt_expiry')
+            handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.extract_jwt_expiry')
             {}
           end
           exp = claims['exp'] || claims[:exp]
           exp ? Time.at(exp.to_i) : Time.now + 3600
         rescue StandardError => e
-          handle_exception(e, level: :debug, operation: 'crypt.spiffe.workload_api_client.extract_jwt_expiry')
+          handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.extract_jwt_expiry')
           Time.now + 3600
         end
       end

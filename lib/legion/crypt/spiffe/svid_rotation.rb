@@ -43,7 +43,7 @@ module Legion
           begin
             @thread&.wakeup
           rescue ThreadError => e
-            handle_exception(e, level: :debug, operation: 'crypt.spiffe.svid_rotation.stop')
+            handle_exception(e, level: :warn, operation: 'crypt.spiffe.svid_rotation.stop')
             nil
           end
           @thread&.join(3)
@@ -121,10 +121,7 @@ module Legion
 
         def interruptible_sleep(seconds)
           deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + seconds
-          loop do
-            remaining = deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-            break if remaining <= 0 || !@running
-
+          while @running && (remaining = deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)).positive?
             sleep([remaining, 1.0].min)
           end
         end

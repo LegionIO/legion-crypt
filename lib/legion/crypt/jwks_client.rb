@@ -2,9 +2,9 @@
 
 require 'net/http'
 require 'uri'
-require 'json'
 require 'openssl'
 require 'jwt'
+require 'legion/json'
 require 'legion/logging/helper'
 require 'legion/crypt/settings'
 require 'concurrent'
@@ -54,8 +54,7 @@ module Legion
           Thread.new do
             fetch_keys(jwks_url)
           rescue StandardError => e
-            handle_exception(e, level: :debug, operation: 'crypt.jwks.prefetch', jwks_url: jwks_url) if respond_to?(:handle_exception)
-            log.debug "JWKS prefetch failed for #{jwks_url}: #{e.message}" if respond_to?(:log)
+            handle_exception(e, level: :warn, operation: 'crypt.jwks.prefetch', jwks_url: jwks_url)
           end
         end
 
@@ -65,11 +64,10 @@ module Legion
           @refresh_task = Concurrent::TimerTask.new(execution_interval: interval, run_now: false) do
             fetch_keys(jwks_url)
           rescue StandardError => e
-            handle_exception(e, level: :debug, operation: 'crypt.jwks.background_refresh', jwks_url: jwks_url) if respond_to?(:handle_exception)
-            log.debug "JWKS background refresh failed: #{e.message}" if respond_to?(:log)
+            handle_exception(e, level: :warn, operation: 'crypt.jwks.background_refresh', jwks_url: jwks_url)
           end
           @refresh_task.execute
-          log.info "JWKS background refresh started (interval=#{interval}s)" if respond_to?(:log)
+          log.info "JWKS background refresh started (interval=#{interval}s)"
         end
 
         def stop_background_refresh!
@@ -138,7 +136,7 @@ module Legion
           response.body
         rescue StandardError => e
           unless e.is_a?(Legion::Crypt::JWT::Error)
-            handle_exception(e, level: :warn, operation: 'crypt.jwks.http_get', url: url) if respond_to?(:handle_exception)
+            handle_exception(e, level: :warn, operation: 'crypt.jwks.http_get', url: url)
             raise Legion::Crypt::JWT::Error, "failed to fetch JWKS: #{e.message}"
           end
 
@@ -146,11 +144,11 @@ module Legion
         end
 
         def parse_response(body)
-          parsed = ::JSON.parse(body)
-          raise Legion::Crypt::JWT::Error, 'invalid JWKS response: missing keys' unless parsed.is_a?(Hash) && parsed['keys'].is_a?(Array)
+          parsed = Legion::JSON.load(body)
+          raise Legion::Crypt::JWT::Error, 'invalid JWKS response: missing keys' unless parsed.is_a?(Hash) && parsed[:keys].is_a?(Array)
 
           parsed
-        rescue ::JSON::ParserError => e
+        rescue Legion::JSON::ParseError => e
           handle_exception(e, level: :warn, operation: 'crypt.jwks.parse_response')
           raise Legion::Crypt::JWT::Error, "invalid JWKS response: #{e.message}"
         end
@@ -158,14 +156,14 @@ module Legion
         def parse_jwks(jwks_data)
           keys = {}
 
-          jwks_data['keys'].each do |jwk_hash|
-            kid = jwk_hash['kid']
+          jwks_data[:keys].each do |jwk_hash|
+            kid = jwk_hash[:kid]
             next unless kid
 
             jwk = ::JWT::JWK.new(jwk_hash)
             keys[kid] = jwk.public_key
           rescue StandardError => e
-            handle_exception(e, level: :debug, operation: 'crypt.jwks.parse_jwks', kid: kid)
+            handle_exception(e, level: :warn, operation: 'crypt.jwks.parse_jwks', kid: kid)
             next
           end
 
