@@ -5,8 +5,9 @@ require 'legion/crypt/vault/leases'
 
 # A minimal host that mixes in the Leases module, standing in for a Vault::Session.
 # The module is mixed into its host (the Session) and calls host-provided methods
-# (logical_read, sys_renew, sys_revoke, monotonic_now, lifecycle_current?, handle_exception,
-# log); this host supplies those plus the lease-state ivars the module operates on.
+# (logical_read, sys_renew, sys_revoke, consumer_publish_entitled?, monotonic_now,
+# lifecycle_current?, handle_exception, log); this host supplies those plus the
+# lease-state ivars the module operates on.
 class LeasesModuleHost
   include Legion::Crypt::Vault::Leases
   include Legion::Logging::Helper
@@ -46,6 +47,7 @@ class LeasesModuleHost
 
   def monotonic_now = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
   def lifecycle_current?(*, **) = !@stopped
+  def consumer_publish_entitled? = true
 end
 
 RSpec.describe Legion::Crypt::Vault::Leases do
@@ -138,6 +140,17 @@ RSpec.describe Legion::Crypt::Vault::Leases do
       expect(leases.renew_lease(:postgresql, lease)).to be(true)
       expect(sys).to have_received(:renew).with(lease_id: 'lease-1')
       expect(leases.active_leases[:postgresql][:lease_duration]).to eq(7200)
+    end
+
+    it 'records the extended TTL when the maintenance pass renews with a dup lease record' do
+      leases.instance_variable_get(:@active_leases)[:postgresql][:expires_at] = Time.now + 1
+      renewed = double('Secret', data: nil, lease_id: 'lease-1', lease_duration: 7200, renewable?: true)
+      allow(sys).to receive(:renew).with(lease_id: 'lease-1').and_return(renewed)
+
+      leases.maintain_leases
+
+      expect(leases.active_leases[:postgresql][:lease_duration]).to eq(7200)
+      expect(leases.active_leases[:postgresql][:expires_at]).to be > Time.now + 7000
     end
 
     it 'reissues a lease Vault will not renew' do

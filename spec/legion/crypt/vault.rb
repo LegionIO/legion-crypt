@@ -333,6 +333,65 @@ RSpec.describe Legion::Crypt::Vault do
       expect(candidate.token).to eq('recovery-new-token')
     end
   end
+
+  describe 'handoff consumer gating and promotion' do
+    def gate_grant(token)
+      Legion::Crypt::Vault::Client::Auth.new(data: { client_token: token, lease_duration: 3600, renewable: true,
+                                                     metadata: { username: 'gate@example.com' } })
+    end
+
+    let(:strategy) do
+      dbl = double('auth strategy')
+      allow(dbl).to receive(:authenticate)
+        .and_return(gate_grant('gate-old-token'), gate_grant('gate-new-token'))
+      dbl
+    end
+
+    before do
+      stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
+      stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+      stubs.put('/v1/auth/token/revoke-self') { json_response }
+      Legion::Settings[:crypt][:vault][:default] = :primary
+      Legion::Settings[:crypt][:vault][:clusters][:primary] = {
+        protocol: 'http', address: 'http://vault-primary.example:8200', port: 8200, token: nil, auth_method: 'kerberos'
+      }
+      allow(Legion::Crypt::Vault::Auth::Kerberos).to receive(:new).and_return(strategy)
+    end
+
+    def boot_with_candidate
+      described_class.start
+      active = described_class.active_session(cluster_name: :primary)
+      active.send(:mark_token_rejected)
+      active.send(:next_step).call
+      [active, described_class.candidate_session(cluster_name: :primary)]
+    end
+
+    it 'entitles the candidate, not the superseded active, to drive the consumer during a handoff' do
+      active, candidate = boot_with_candidate
+
+      expect(described_class.publish_entitled?(cluster_name: :primary, session: candidate)).to be(true)
+      expect(described_class.publish_entitled?(cluster_name: :primary, session: active)).to be(false)
+      # A session outside the registry (standalone) has no handoff state to lose.
+      expect(described_class.publish_entitled?(cluster_name: :absent, session: active)).to be(true)
+    end
+
+    it 'promotes the waiting candidate at the deadline without crashing the forced commit' do
+      _active, candidate = boot_with_candidate
+
+      described_class.request_promotion(cluster_name: :primary)
+
+      expect(described_class.active_session(cluster_name: :primary)).to equal(candidate)
+    end
+
+    it 'reissues leases deferred during the handoff once the candidate commits' do
+      _active, candidate = boot_with_candidate
+
+      described_class.send(:defer_reissue, :postgresql)
+      expect(candidate).to receive(:reissue_lease).with(:postgresql)
+
+      described_class.request_promotion(cluster_name: :primary)
+    end
+  end
 end
 
 RSpec.describe Legion::Crypt, 'configured KV mounts' do

@@ -105,6 +105,7 @@ module Legion
         def push_to_settings(name, **)
           name = name.to_sym
           return 0 unless lifecycle_current?
+          return 0 unless consumer_publish_entitled?
 
           data = lease_data(name)
           return 0 if data.nil? || ReferenceBindings.destinations_for(name).empty?
@@ -221,6 +222,8 @@ module Legion
         #   :restored  — consumer verified back on the previous credentials; this
         #                session's lease for the name is retired (revoked)
         #   :uncertain — consumer state cannot be established; both lease sets retained
+        #   :recorded  — this session may not drive the consumer (superseded active
+        #                during a handoff): the record was updated without publishing
         def switch_lease(name:, path:, response:, restore_data:, **)
           name = name.to_sym
           data = response.data
@@ -235,6 +238,12 @@ module Legion
                         expires_at: ttl.positive? ? now + ttl : nil, fetched_at: now, path: path, ownership: ownership }
 
           previous = @state_mutex.synchronize { @active_leases[name] }
+          unless consumer_publish_entitled?
+            # Superseded active during the handoff window: keep this session's
+            # record fresh without driving the consumer the candidate is moving.
+            commit_switch(name: name, candidate: candidate, data: data, previous: previous)
+            return :recorded
+          end
           ReferenceBindings.publish(name: name, data: data)
           outcome = trigger_reconnect(name)
           if outcome == true
@@ -414,7 +423,10 @@ module Legion
           now = Time.now
           @state_mutex.synchronize do
             record = @active_leases[name]
-            next false unless record.equal?(lease)
+            # Same lease record: the maintenance pass passes a dup, and a reissued
+            # lease carries a fresh ownership object.
+            next false unless record && record[:lease_id] == lease[:lease_id] &&
+                              record[:ownership].equal?(lease[:ownership])
 
             record[:lease_duration] = response.lease_duration
             record[:renewable] = response.renewable?
@@ -424,7 +436,7 @@ module Legion
             @wake.broadcast
           end
 
-          if new_data != old_data
+          if new_data != old_data && consumer_publish_entitled?
             begin
               ReferenceBindings.publish(name: name, data: new_data)
               outcome = trigger_reconnect(name)

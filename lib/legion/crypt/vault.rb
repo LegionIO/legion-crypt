@@ -252,8 +252,11 @@ module Legion
             return false unless current&.dig(:candidate).equal?(candidate) && current[:handoff_in_progress]
 
             old_active = current[:active]
+            # deferred_reissues is intentionally NOT cleared here: the drain that
+            # follows the swap consumes (and clears) the queue. Clearing it in the
+            # swap would hand the drain an empty queue.
             slots[name] = current.merge(active: candidate, candidate: nil, retiring: old_active,
-                                        handoff_in_progress: false, deferred_reissues: [],
+                                        handoff_in_progress: false,
                                         generation: current[:generation] + 1).freeze
             true
           end
@@ -279,6 +282,23 @@ module Legion
           return false if candidate.nil?
 
           request_commit(cluster_name: cluster_name, candidate: candidate, forced: true)
+        end
+
+        # The sessions that may drive the consumer (publish + rebuild): the
+        # candidate while its handoff is in flight, the active session while no
+        # handoff is in flight, and sessions outside the registry (standalone —
+        # no handoff state exists for them). A superseded active — handoff in
+        # flight with a live candidate — keeps its own records but stops driving,
+        # so a rotated renewal on the old session cannot undo the candidate's
+        # verified switch.
+        def publish_entitled?(cluster_name:, session:, **)
+          registry_mutex.synchronize do
+            current = slots[resolve(cluster_name)]
+            return true if current.nil?
+            return true if current[:candidate].equal?(session)
+
+            current[:active].equal?(session) && !current[:handoff_in_progress]
+          end
         end
 
         # B's deadline with no consumer on B: drop the candidate slot; the caller

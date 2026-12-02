@@ -257,9 +257,13 @@ module Legion
         end
 
         def token_dead?
-          @state_mutex.synchronize do
-            @rejected || (@expires_at && @expires_at <= Time.now)
-          end
+          @state_mutex.synchronize { token_dead_state? }
+        end
+
+        # Caller holds @state_mutex (token_dead? and terminal_state? both do —
+        # the mutex is non-reentrant).
+        def token_dead_state?
+          @rejected || (@expires_at && @expires_at <= Time.now)
         end
 
         def expires_at
@@ -303,6 +307,14 @@ module Legion
           @state_mutex.synchronize { @activated = true }
         end
 
+        # Consumer-driving gate (see Legion::Crypt::Vault.publish_entitled?): the
+        # candidate while its handoff is in flight, the active session while no
+        # handoff is in flight. A superseded active fails this during the handoff
+        # window even though it is not yet dethroned.
+        def consumer_publish_entitled?
+          Legion::Crypt::Vault.publish_entitled?(cluster_name: @cluster_name, session: self)
+        end
+
         # Lock-free: the role flags are plain booleans; a torn read costs at most
         # one scheduling tick. (A synchronized version would deadlock inside
         # next_wake_delay, which already holds the state mutex.)
@@ -310,6 +322,29 @@ module Legion
           return :retiring if @dethroned
 
           @activated ? :active : :candidate
+        end
+
+        # Forced-commit path (deadline promotion): best-effort publish + rebuild for
+        # every lease not verified switched. Results do not block the commit;
+        # stragglers coast on their previous credentials until those leases expire.
+        # Facade-driven (Vault.request_commit), hence public alongside dethroned/activated.
+        def finish_remaining_switches
+          @effective_defs.keys.map(&:to_sym).each do |name|
+            break unless lifecycle_current?
+            next unless @state_mutex.synchronize { @lease_states[name] } != :switched
+
+            data = lease_data(name)
+            next unless data
+
+            begin
+              ReferenceBindings.publish(name: name, data: data)
+              outcome = trigger_reconnect(name)
+              @state_mutex.synchronize { @lease_states[name] = outcome == true ? :switched : :uncertain }
+              record_consumer_on(name, data) if outcome == true
+            rescue StandardError => e
+              handle_exception(e, level: :warn, operation: 'crypt.vault_session.finish_switch', lease_name: name)
+            end
+          end
         end
 
         private
@@ -405,7 +440,12 @@ module Legion
 
           @state_mutex.synchronize do
             @token_max_ttl = max
-            @rotation_budget = max ? [HANDOFF_BUDGET, (max * 0.25)].min : 0
+            # Budget against the shorter of the startup maximum and this grant's
+            # own duration: a renewable grant's live deadline is its current TTL
+            # (renewals keep extending it), so a short-lived grant must not read
+            # as "near expiry" against a long maximum and loop into replacement.
+            base = [max, @lease_duration].min
+            @rotation_budget = base ? [HANDOFF_BUDGET, (base * 0.25)].min : 0
           end
         end
 
@@ -598,8 +638,15 @@ module Legion
           end
         end
 
+        # The planned point (startup maximum) OR the live expiry: for a renewable
+        # token the startup maximum can be days stale, so a dead-or-expired live
+        # expiry promotes the waiting candidate now.
         def deadline_reached?
-          @state_mutex.synchronize { @token_max_ttl && monotonic_now >= (@issued_monotonic + @token_max_ttl) }
+          @state_mutex.synchronize do
+            planned = @token_max_ttl && monotonic_now >= (@issued_monotonic + @token_max_ttl)
+            live = @expires_at && @expires_at <= Time.now
+            planned || live
+          end
         end
 
         def request_successor
@@ -622,8 +669,11 @@ module Legion
         end
 
         def request_promotion
+          # Flag only on a committed promotion: a failed attempt retries on the
+          # next tick instead of latching forever.
+          return unless Legion::Crypt::Vault.request_promotion(cluster_name: @cluster_name)
+
           @promotion_requested = true
-          Legion::Crypt::Vault.request_promotion(cluster_name: @cluster_name)
         end
 
         # --- handoff (this session as candidate B) ---
@@ -662,7 +712,11 @@ module Legion
         end
 
         def own_deadline_reached?
-          @state_mutex.synchronize { @token_max_ttl && monotonic_now >= (@issued_monotonic + @token_max_ttl) }
+          @state_mutex.synchronize do
+            planned = @token_max_ttl && monotonic_now >= (@issued_monotonic + @token_max_ttl)
+            live = @expires_at && @expires_at <= Time.now
+            planned || live
+          end
         end
 
         # B's own hard deadline while still a candidate: promote if any consumer may be
@@ -678,28 +732,6 @@ module Legion
 
         def request_commit(forced: false)
           Legion::Crypt::Vault.request_commit(cluster_name: @cluster_name, candidate: self, forced: forced)
-        end
-
-        # Forced-commit path (deadline promotion): best-effort publish + rebuild for
-        # every lease not verified switched. Results do not block the commit;
-        # stragglers coast on their previous credentials until those leases expire.
-        def finish_remaining_switches
-          @effective_defs.keys.map(&:to_sym).each do |name|
-            break unless lifecycle_current?
-            next unless @state_mutex.synchronize { @lease_states[name] } != :switched
-
-            data = lease_data(name)
-            next unless data
-
-            begin
-              ReferenceBindings.publish(name: name, data: data)
-              outcome = trigger_reconnect(name)
-              @state_mutex.synchronize { @lease_states[name] = outcome == true ? :switched : :uncertain }
-              record_consumer_on(name, data) if outcome == true
-            rescue StandardError => e
-              handle_exception(e, level: :warn, operation: 'crypt.vault_session.finish_switch', lease_name: name)
-            end
-          end
         end
 
         # --- shutdown helpers ---
@@ -784,7 +816,7 @@ module Legion
         # Dethroned decay terminal: token dead and nothing left to serve or revoke.
         def terminal_state?
           @state_mutex.synchronize do
-            @dethroned && token_dead? &&
+            @dethroned && token_dead_state? &&
               @active_leases.values.all? { |lease| !lease_unexpired?(lease: lease) } &&
               @owned_leases.values.all? { |entry| entry[:terminal] || @owned_leases.empty? }
           end

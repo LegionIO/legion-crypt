@@ -240,6 +240,13 @@ RSpec.describe Legion::Crypt::Vault::Session do
         expect(Legion::Crypt::Vault).not_to have_received(:request_successor)
       end
     end
+
+    it 'reaches the dethroned terminal state without a recursive locking error' do
+      session.dethroned
+      session.send(:mark_token_rejected)
+
+      expect(session.send(:terminal_state?)).to be(true)
+    end
   end
 
   describe 'proactive replacement handoff' do
@@ -287,6 +294,25 @@ RSpec.describe Legion::Crypt::Vault::Session do
         expect(session.send(:handoff_due?)).to be(false)
         session.send(:next_step).call
         expect(Legion::Crypt::Vault).not_to have_received(:request_successor)
+      end
+    end
+
+    context 'with a short-lived renewable kerberos grant' do
+      let(:initial_grant) { grant(token: 'old-token', ttl: 60) }
+
+      it 'does not hand off while the token is live — renewals, not replacement, hold it' do
+        allow(Legion::Crypt::Vault).to receive(:request_successor)
+
+        expect(session.send(:handoff_due?)).to be(false)
+        session.send(:next_step).call
+        expect(Legion::Crypt::Vault).not_to have_received(:request_successor)
+      end
+
+      it 'hands off once the live expiry enters the grant-scaled budget' do
+        allow(Legion::Crypt::Vault).to receive(:request_successor).and_return(true)
+        session.instance_variable_set(:@expires_at, Time.now + 10)
+
+        expect(session.send(:handoff_due?)).to be(true)
       end
     end
   end

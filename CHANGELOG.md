@@ -1,5 +1,22 @@
 # Legion::Crypt
 
+## [1.6.2] - 2026-12-02
+
+### Changed
+- The `Vault::Client` endpoint surface is now flat methods on the session host: `logical_read` / `logical_write` / `logical_delete`, `kv_read(mount:, path:)` / `kv_write` / `kv_read_metadata`, and `sys_renew` / `sys_revoke`. The `logical` / `sys` / `kv` wrapper objects and the `HealthStatus` wrapper are removed.
+
+### Fixed
+- Boot-installed and login-replacement sessions start in the `:active` role, so the token handoff and recovery triggers actually run; a Kerberos session no longer dies at its TTL and stays dead.
+- The successor handoff now starts BEFORE the token expires: when Vault stops extending the expiry on renewal, when the live expiry enters the rotation budget, or when a reauthable token is already terminally dead. The rotation budget is scaled to the grant's own duration, so short-lived renewable tokens renew instead of looping into continuous replacement.
+- The rotation maximum is derived from the token's own lookup (explicit max or the documented 32-day system default); the `sys/mounts` and `sys/policies` config probes are removed.
+- Lease renewals run from the maintenance pass now record the extended TTL (the identity check compared against the dup the pass hands over).
+- A superseded active session no longer drives the consumer while a candidate's handoff is in flight: rotated renewals and reissues update its own records without publishing, so they cannot undo the candidate's verified switch.
+- Forced (deadline) promotion no longer crashes on a private method call; a failed promotion attempt retries on the next tick instead of latching; deadline checks respect the live expiry, not only the startup maximum.
+- Dethroned sessions no longer raise a recursive mutex lock error when evaluating their terminal state.
+- Lease reissues deferred during a handoff are no longer discarded: the commit swap preserves the queue and the post-commit drain consumes it.
+- Raw response dumps are out of the logs (Kerberos auth response, logical write bodies). `logical_write` logs the completion with the path only.
+- Standards pass across the gem: `Logging::Helper` includes where the module calls `log` / `handle_exception`, no `:debug` exception levels, `Legion::JSON` only, dead hard-dependency guards removed, hard-capped `loop do` constructs bounded, settings bracket access with registered defaults.
+
 ## [1.6.1] - 2026-12-02
 
 ### Fixed
