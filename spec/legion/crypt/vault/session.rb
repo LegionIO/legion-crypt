@@ -48,6 +48,17 @@ RSpec.describe Legion::Crypt::Vault::Session do
     allow(Thread).to receive(:new).and_return(instance_double(Thread, alive?: true, :name= => nil, join: nil))
   end
 
+  describe 'construction' do
+    it 'inherits the registered operation_timeout when no explicit timeout is given' do
+      Legion::Settings[:crypt][:vault][:operation_timeout] = 17
+
+      session = described_class.new(cluster_name: cluster_name, address: address, auth_method: auth_method,
+                                    lease_defs: lease_defs, minted: minted)
+
+      expect(session.timeout).to eq(17)
+    end
+  end
+
   describe '#activate!' do
     context 'minted (auth strategy)' do
       it 'authenticates through the strategy with the session as host and installs the grant' do

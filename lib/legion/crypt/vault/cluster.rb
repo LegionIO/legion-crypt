@@ -84,7 +84,9 @@ module Legion
           raise ArgumentError, "Vault cluster not configured: #{cluster_name.inspect}" unless config.is_a?(Hash)
 
           tls = Legion::Crypt::TLS.migrate_legacy(config[:tls] || {})
-          verify = %w[none mutual].include?(tls[:verify].to_s) ? tls[:verify].to_s : Legion::Settings[:crypt][:vault][:tls][:verify]
+          # An explicit cluster verify (peer/none/mutual) always wins; only
+          # unrecognized values fall back to the registered default.
+          verify = %w[peer none mutual].include?(tls[:verify].to_s) ? tls[:verify].to_s : Legion::Settings[:crypt][:vault][:tls][:verify]
           namespace = config.key?(:namespace) ? config[:namespace] : Legion::Settings[:crypt][:vault][:vault_namespace]
 
           building = Thread.current[:legion_vault_tls_building] ||= []

@@ -41,7 +41,7 @@ module Legion
 
         # Construction configures the HTTP wrapper only — no token yet. The token
         # enters exactly once, through activate!, before the lifecycle starts.
-        def initialize(cluster_name:, address:, namespace: nil, timeout: 5, tls: {},
+        def initialize(cluster_name:, address:, namespace: nil, timeout: nil, tls: {},
                        auth_method: nil, lease_defs: {}, minted: false, issued_at: Time.now, **)
           vault_client_configure(address: address, namespace: namespace, timeout: timeout, tls: tls)
           @cluster_name = cluster_name

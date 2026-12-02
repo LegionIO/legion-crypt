@@ -23,11 +23,11 @@ module Legion
       class << self
         include Legion::Logging::Helper
 
-        def fetch_keys(jwks_url)
+        def fetch_keys(jwks_url, **)
           with_url_lock(jwks_url) { refresh_keys(jwks_url: jwks_url) }
         end
 
-        def find_key(jwks_url, kid)
+        def find_key(jwks_url, kid, **)
           cached = cache_read(jwks_url)
           return cached[:keys][kid] if cached && !expired?(cached[:fetched_at]) && cached[:keys][kid]
 
@@ -50,7 +50,7 @@ module Legion
           end
         end
 
-        def prefetch!(jwks_url)
+        def prefetch!(jwks_url, **)
           Thread.new do
             fetch_keys(jwks_url)
           rescue StandardError => e

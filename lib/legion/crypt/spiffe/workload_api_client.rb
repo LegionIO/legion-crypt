@@ -60,7 +60,6 @@ module Legion
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.spiffe.workload_api_client.fetch_x509_svid',
                            socket_path: @socket_path)
-          log.error("[SPIFFE] X.509 SVID fetch failed: #{e.message}")
           raise
         end
 
@@ -73,12 +72,10 @@ module Legion
         rescue Legion::Crypt::Spiffe::WorkloadApiError, IOError, Errno::ENOENT, Errno::ECONNREFUSED, Errno::EPIPE => e
           handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.fetch_jwt_svid',
                            socket_path: @socket_path, audience: audience)
-          log.warn("[SPIFFE] JWT SVID fetch failed (#{e.message})")
           raise Legion::Crypt::Spiffe::SvidError, "Failed to fetch JWT SVID for audience '#{audience}': #{e.message}"
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.spiffe.workload_api_client.fetch_jwt_svid',
                            socket_path: @socket_path, audience: audience)
-          log.error("[SPIFFE] JWT SVID fetch failed: #{e.message}")
           raise Legion::Crypt::Spiffe::SvidError, "Failed to fetch JWT SVID for audience '#{audience}': #{e.message}"
         end
 
@@ -380,7 +377,6 @@ module Legion
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.spiffe.workload_api_client.self_signed_fallback',
                            trust_domain: @trust_domain)
-          log.error("[SPIFFE] Self-signed fallback generation failed: #{e.message}")
           raise
         end
 
@@ -458,7 +454,14 @@ module Legion
           exp = claims[:exp]
           raise Legion::Crypt::Spiffe::SvidError, 'JWT SVID has no exp claim' unless exp
 
-          Time.at(exp.to_i)
+          # exp must be a finite number (RFC 7519 NumericDate) — .to_i must not
+          # partially interpret a string like "9999999999junk".
+          exp_value = exp.is_a?(String) && exp.match?(/\A-?\d+\z/) ? exp.to_i : exp
+          unless exp_value.is_a?(Numeric) && exp_value.finite?
+            raise Legion::Crypt::Spiffe::SvidError, "JWT SVID exp claim is not a finite number: #{exp.inspect}"
+          end
+
+          Time.at(exp_value.to_i)
         rescue Legion::Crypt::Spiffe::SvidError
           raise
         rescue StandardError => e

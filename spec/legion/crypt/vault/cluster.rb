@@ -147,6 +147,13 @@ RSpec.describe Legion::Crypt::Vault::Cluster do
       expect(test_object.resolve_connection(cluster_name: :alpha)[:tls][:verify]).to eq(:none)
     end
 
+    it 'keeps an explicit cluster peer verification when the registered default is none' do
+      Legion::Settings[:crypt][:vault][:tls][:verify] = 'none'
+      cluster_alpha[:tls] = { verify: 'peer' }
+
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:tls][:verify]).to eq(:peer)
+    end
+
     it 'rejects an unknown cluster' do
       expect { test_object.resolve_connection(cluster_name: :unknown) }.to raise_error(KeyError)
     end

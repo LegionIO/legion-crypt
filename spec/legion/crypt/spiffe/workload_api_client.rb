@@ -292,6 +292,14 @@ RSpec.describe Legion::Crypt::Spiffe::WorkloadApiClient do
       it 'fails closed for a malformed token' do
         expect { client.send(:extract_jwt_expiry, 'not.a.jwt') }.to raise_error(Legion::Crypt::Spiffe::SvidError)
       end
+
+      it 'fails closed on a malformed exp value rather than partially interpreting it' do
+        claims = Legion::JSON.dump({ 'exp' => '9999999999junk' })
+        b64    = Base64.urlsafe_encode64(claims, padding: false)
+        token  = "header.#{b64}.sig"
+
+        expect { client.send(:extract_jwt_expiry, token) }.to raise_error(Legion::Crypt::Spiffe::SvidError)
+      end
     end
   end
 end

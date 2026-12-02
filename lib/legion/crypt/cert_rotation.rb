@@ -151,7 +151,6 @@ module Legion
         Legion::Events.emit('cert.rotated', serial: cert[:serial], expiry: cert[:expiry])
       rescue StandardError => e
         handle_exception(e, level: :warn, operation: 'crypt.cert_rotation.emit_rotated_event')
-        log.warn("[mTLS] Event emit failed: #{e.message}")
       end
     end
   end

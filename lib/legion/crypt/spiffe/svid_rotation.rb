@@ -93,7 +93,6 @@ module Legion
             rotate!
           rescue StandardError => e
             handle_exception(e, level: :error, operation: 'crypt.spiffe.svid_rotation.rotation_loop')
-            log.error("[SPIFFE] Initial SVID fetch failed: #{e.message}")
           end
           loop_check
         end
@@ -108,12 +107,10 @@ module Legion
               rotate!
             rescue StandardError => e
               handle_exception(e, level: :error, operation: 'crypt.spiffe.svid_rotation.loop_check')
-              log.error("[SPIFFE] SVID rotation failed: #{e.message}")
             end
           end
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.spiffe.svid_rotation.loop_check')
-          log.error("[SPIFFE] SvidRotation loop error: #{e.message}")
           retry if @running
         end
 

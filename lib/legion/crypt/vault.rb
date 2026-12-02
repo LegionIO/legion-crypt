@@ -379,7 +379,7 @@ module Legion
         # During an in-flight handoff the request is queued/coalesced and false is
         # returned under the existing Boolean contract; the queue drains against the
         # session active after commit or rollback.
-        def reissue_requested(name)
+        def reissue_requested(name, **)
           name = name.to_sym
           record = slots[Legion::Crypt.default_cluster_name]
           session = record&.dig(:active)
@@ -393,7 +393,7 @@ module Legion
           end
         end
 
-        def defer_reissue(name)
+        def defer_reissue(name, **)
           name = name.to_sym
           default = Legion::Crypt.default_cluster_name
           accepted = registry_mutex.synchronize do
@@ -422,7 +422,7 @@ module Legion
           Legion::Crypt::Vault::ReferenceBindings.update_settings_refs(settings: settings, publish: publish, reader: reader, &)
         end
 
-        def active_lease_value(name, key)
+        def active_lease_value(name, key, **)
           active_session(cluster_name: nil)&.fetch(name, key)
         end
 
@@ -433,13 +433,13 @@ module Legion
         # Compatibility delegate for mTLS/entity helpers: the active session IS the
         # Vault HTTP endpoint (it includes Vault::Client), so callers get
         # `.logical_read`/`.kv_read`/`.sys_renew`/`.token` directly from it.
-        def vault_client(cluster_name = nil)
+        def vault_client(cluster_name = nil, **)
           active_session(cluster_name: cluster_name)
         end
 
         # --- KV routing (active slot only) ---
 
-        def read(path, type = nil, cluster_name: nil)
+        def read(path, type = nil, cluster_name: nil, **)
           session = route_session(cluster_name:)
           full_path = type.nil? || type.to_s.empty? ? path : "#{type}/#{path}"
           lease = session.logical_read(path: full_path)
@@ -451,7 +451,7 @@ module Legion
           raise
         end
 
-        def get(path, cluster_name: nil)
+        def get(path, cluster_name: nil, **)
           session = route_session(cluster_name:)
           result = session.kv_read(mount: Legion::Settings[:crypt][:vault][:kv_path], path: path)
           return if result.nil?
@@ -470,7 +470,7 @@ module Legion
           raise
         end
 
-        def delete(path, cluster_name: nil)
+        def delete(path, cluster_name: nil, **)
           session = route_session(cluster_name:)
           session.logical_delete(path: path)
           { success: true, path: path }
@@ -479,7 +479,7 @@ module Legion
           { success: false, path: path, error: e.message }
         end
 
-        def exist?(path, cluster_name: nil)
+        def exist?(path, cluster_name: nil, **)
           session = route_session(cluster_name:)
           !session.kv_read_metadata(mount: Legion::Settings[:crypt][:vault][:kv_path], path: path).nil?
         end
