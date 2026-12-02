@@ -22,7 +22,7 @@ RSpec.describe Legion::Crypt::Vault::Session do
   end
 
   def grant(token:, renewable: true, ttl: 3600)
-    Legion::Crypt::Vault::Client::Auth.new(data: { client_token: token, lease_duration: ttl, renewable: renewable,
+    Legion::Crypt::Vault::Grant.new(data: { client_token: token, lease_duration: ttl, renewable: renewable,
                                                    metadata: { username: 'user@EXAMPLE.COM' } })
   end
 
@@ -60,8 +60,10 @@ RSpec.describe Legion::Crypt::Vault::Session do
         expect(session.principal).to eq('user@EXAMPLE.COM')
         expect(session.minted?).to be(true)
         expect(session.grant_hash).to include(token: 'old-token', lease_duration: 3600, renewable: true)
-        # No explicit, mount, or policy cap: the documented Vault system default applies.
-        expect(session.token_max_ttl).to eq(32 * 24 * 3600)
+        # No explicit max on this grant: the maximum is UNKNOWN (nil), not an
+        # assumed system default — rotation is driven by the live expiry and the
+        # renewal-extension signals, not a guessed ceiling.
+        expect(session.token_max_ttl).to be_nil
       end
 
       it 'treats a failed lookup-self as operational and still completes activation' do

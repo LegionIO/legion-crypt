@@ -10,7 +10,7 @@ module Legion
       extend Legion::Logging::Helper
 
       class << self
-        def derive_key(master_key:, tenant_id:, context: nil)
+        def derive_key(master_key:, tenant_id:, context: nil, **)
           context = Legion::Settings[:crypt][:partition_keys][:derivation_context] if context.nil?
           log.debug "PartitionKeys deriving key for tenant #{tenant_id}"
           salt = OpenSSL::Digest::SHA256.digest(tenant_id.to_s)
@@ -20,7 +20,7 @@ module Legion
           raise
         end
 
-        def encrypt_for_tenant(plaintext:, tenant_id:, master_key:)
+        def encrypt_for_tenant(plaintext:, tenant_id:, master_key:, **)
           key = derive_key(master_key: master_key, tenant_id: tenant_id)
           cipher = OpenSSL::Cipher.new('aes-256-gcm')
           cipher.encrypt
@@ -36,7 +36,7 @@ module Legion
           raise
         end
 
-        def decrypt_for_tenant(ciphertext:, init_vector:, auth_tag:, tenant_id:, master_key:)
+        def decrypt_for_tenant(ciphertext:, init_vector:, auth_tag:, tenant_id:, master_key:, **)
           raise ArgumentError, 'invalid GCM authentication tag length' unless auth_tag.is_a?(String) && auth_tag.bytesize == 16
 
           key = derive_key(master_key: master_key, tenant_id: tenant_id)

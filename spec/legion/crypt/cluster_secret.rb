@@ -69,7 +69,7 @@ RSpec.describe Legion::Crypt::ClusterSecret do
     allow(request).to receive(:publish) { published << true }
     responder = Thread.new do
       published.pop
-      @cs.set_cluster_secret(peer_secret, false)
+      @cs.set_cluster_secret(value: peer_secret, push_to_vault: false)
     end
 
     expect(@cs.cs).to eq(Digest::SHA256.digest(peer_secret))
@@ -133,7 +133,7 @@ RSpec.describe Legion::Crypt::ClusterSecret do
     configuration[:vault][:connected] = true
     configuration[:vault][:push_cluster_secret] = true
     allow(Legion::Crypt).to receive(:write).and_raise(StandardError, 'permission denied')
-    @cs.set_cluster_secret(secret)
+    @cs.set_cluster_secret(value: secret)
     expect(@cs.cs).to eq(Digest::SHA256.digest(secret))
   end
 
@@ -146,11 +146,11 @@ RSpec.describe Legion::Crypt::ClusterSecret do
     allow(Legion::Crypt).to receive(:exist?) { |path| vault_store.key?(path) }
     allow(Legion::Crypt).to receive(:get) { |path| vault_store[path] }
 
-    @cs.set_cluster_secret(initial_secret)
+    @cs.set_cluster_secret(value: initial_secret)
     expect(@cs.cs).to eq(Digest::SHA256.digest(initial_secret))
     configuration[:cluster_secret] = nil
     expect(@cs.cs).to eq(Digest::SHA256.digest(initial_secret))
-    @cs.set_cluster_secret(rotated_secret, false)
+    @cs.set_cluster_secret(value: rotated_secret, push_to_vault: false)
     expect(@cs.cs).to eq(Digest::SHA256.digest(rotated_secret))
   end
 end

@@ -149,7 +149,7 @@ RSpec.describe Legion::Crypt::Vault do
     end
 
     it 'applies the whole-close deadline even when the caller supplies none' do
-      stub_const('Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT', 0.45)
+      Legion::Settings[:crypt][:vault][:shutdown_timeout] = 0.45
       boot_two_clusters
       Legion::Settings[:crypt][:vault][:operation_timeout] = 1
       stubs.put('/v1/sys/leases/revoke') do
@@ -294,7 +294,7 @@ RSpec.describe Legion::Crypt::Vault do
 
   describe 'token death recovery' do
     def recovery_grant(token)
-      Legion::Crypt::Vault::Client::Auth.new(data: { client_token: token, lease_duration: 3600, renewable: true,
+      Legion::Crypt::Vault::Grant.new(data: { client_token: token, lease_duration: 3600, renewable: true,
                                                      metadata: { username: 'recovery@example.com' } })
     end
 
@@ -336,7 +336,7 @@ RSpec.describe Legion::Crypt::Vault do
 
   describe 'handoff consumer gating and promotion' do
     def gate_grant(token)
-      Legion::Crypt::Vault::Client::Auth.new(data: { client_token: token, lease_duration: 3600, renewable: true,
+      Legion::Crypt::Vault::Grant.new(data: { client_token: token, lease_duration: 3600, renewable: true,
                                                      metadata: { username: 'gate@example.com' } })
     end
 

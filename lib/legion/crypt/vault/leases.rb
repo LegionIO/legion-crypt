@@ -23,9 +23,9 @@ module Legion
       module Leases
         include Legion::Logging::Helper
 
-        RENEWAL_CHECK_INTERVAL = 5
-        MINIMUM_SLEEP = 0.01
-        MAX_RETRY_DELAY = 60
+        # Operational policy (check interval, retry ceiling, renewal ratio,
+        # reconnect polls) is registered under crypt.vault — see
+        # Legion::Crypt::Settings.vault.
 
         attr_reader :active_leases
 
@@ -108,9 +108,9 @@ module Legion
           return 0 unless consumer_publish_entitled?
 
           data = lease_data(name)
-          return 0 if data.nil? || ReferenceBindings.destinations_for(name).empty?
+          return 0 if data.nil? || Legion::Crypt::Vault::ReferenceBindings.destinations_for(name).empty?
 
-          written = ReferenceBindings.publish(name: name, data: data)
+          written = Legion::Crypt::Vault::ReferenceBindings.publish(name: name, data: data)
           log.info "Lease '#{name}' pushed to settings — #{written} reference(s) updated" if written.positive?
           written
         end
@@ -196,7 +196,7 @@ module Legion
           data = lease_data(name)
           return nil unless data
 
-          ReferenceBindings.publish(name: name, data: data)
+          Legion::Crypt::Vault::ReferenceBindings.publish(name: name, data: data)
           outcome = trigger_reconnect(name)
           if outcome == true
             record_consumer_on(name, data)
@@ -258,7 +258,7 @@ module Legion
             end
             return :recorded
           end
-          ReferenceBindings.publish(name: name, data: data)
+          Legion::Crypt::Vault::ReferenceBindings.publish(name: name, data: data)
           outcome = trigger_reconnect(name)
           if outcome == true
             commit_switch(name: name, candidate: candidate, data: data, previous: previous)
@@ -313,7 +313,7 @@ module Legion
           data = successor.lease_data(name)
           return if data.nil? || data.empty?
 
-          ReferenceBindings.publish(name: name, data: data)
+          Legion::Crypt::Vault::ReferenceBindings.publish(name: name, data: data)
           trigger_reconnect(name)
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'crypt.vault_leases.restore_lost_entitlement', lease_name: name)
@@ -323,7 +323,7 @@ module Legion
         def restore_after_failed_switch(name:, restore_data:)
           return false if restore_data.nil? || restore_data.empty?
 
-          ReferenceBindings.publish(name: name, data: restore_data)
+          Legion::Crypt::Vault::ReferenceBindings.publish(name: name, data: restore_data)
           trigger_reconnect(name) == true
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.vault_leases.restore_switch', lease_name: name)
@@ -361,10 +361,11 @@ module Legion
             # Bunny starts sessions asynchronously: a returned force_reconnect does
             # not yet mean an open session. Bounded wait for the handshake instead
             # of one racy check (a successful reconnect must not read as a failure).
-            20.times do
+            vault = Legion::Settings[:crypt][:vault]
+            vault[:reconnect_polls].times do
               return true if connection.session_open?
 
-              sleep 0.1
+              sleep vault[:reconnect_poll_interval]
             end
             false
           when :postgresql
@@ -477,7 +478,7 @@ module Legion
 
           if new_data != old_data && consumer_publish_entitled?
             begin
-              ReferenceBindings.publish(name: name, data: new_data)
+              Legion::Crypt::Vault::ReferenceBindings.publish(name: name, data: new_data)
               outcome = trigger_reconnect(name)
               restore_after_failed_switch(name: name, restore_data: old_data) unless outcome == true
               restore_after_lost_entitlement(name: name) unless consumer_publish_entitled?
@@ -602,7 +603,7 @@ module Legion
             item = @owned_leases[key]
             if item.equal?(entry)
               item[:attempts] = [item[:attempts] + 1, 7].min
-              item[:next_attempt_at] = monotonic_now + [2**(item[:attempts] - 1), MAX_RETRY_DELAY].min
+              item[:next_attempt_at] = monotonic_now + [2**(item[:attempts] - 1), Legion::Settings[:crypt][:vault][:lease_retry_max]].min
             end
           end
           :retry
@@ -662,7 +663,7 @@ module Legion
           bootstrap = bootstrap_lease_data(name)
           return bootstrap if bootstrap
 
-          values = ReferenceBindings.values_at(name)
+          values = Legion::Crypt::Vault::ReferenceBindings.values_at(name)
           values.empty? ? nil : values
         end
 
@@ -679,7 +680,9 @@ module Legion
 
         def read_dynamic_lease(path:)
           Legion::Crypt::Vault::Operation.with_timeout { logical_read(path: path) }
-        rescue StandardError => e
+        rescue Legion::Crypt::Vault::HTTPError, Faraday::Error, Timeout::Error => e
+          # Operational failure only: programming errors propagate, they are not
+          # retried-forever lease misses.
           handle_exception(e, level: :warn, operation: 'crypt.vault_leases.read_dynamic_lease', path: path)
           nil
         end
@@ -694,7 +697,7 @@ module Legion
             attempts = previous && previous[:path] == path ? previous[:attempts] : 0
             attempts = [attempts + 1, 7].min
             @pending[name] = { path: path, operation: operation, attempts: attempts,
-                               next_attempt_at: monotonic_now + [2**(attempts - 1), MAX_RETRY_DELAY].min }
+                               next_attempt_at: monotonic_now + [2**(attempts - 1), Legion::Settings[:crypt][:vault][:lease_retry_max]].min }
             @wake.broadcast
           end
         end
@@ -736,10 +739,10 @@ module Legion
 
         def renewal_delay_for(lease:, **)
           ttl = lease[:lease_duration] || 0
-          return lease[:fetched_at] + RENEWAL_CHECK_INTERVAL - Time.now unless ttl.positive?
+          return lease[:fetched_at] + Legion::Settings[:crypt][:vault][:renewal_check_interval] - Time.now unless ttl.positive?
           return 0 unless lease[:expires_at]
 
-          lease[:expires_at] - Time.now - (ttl * 0.5)
+          lease[:expires_at] - Time.now - (ttl * Legion::Settings[:crypt][:vault][:lease_renewal_ratio])
         end
 
         def validate_lease_data!(name:, data:, **)

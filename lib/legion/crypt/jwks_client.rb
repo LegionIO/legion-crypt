@@ -12,8 +12,8 @@ require 'concurrent'
 module Legion
   module Crypt
     module JwksClient
-      CACHE_TTL = 3600
-      MISS_REFRESH_COOLDOWN = 30
+      # Cache TTL, miss-refresh cooldown, and HTTP timeouts are registered under
+      # crypt.jwt — see Legion::Crypt::Settings.jwt.
 
       @cache = {}
       @cache_mutex = Mutex.new
@@ -58,7 +58,8 @@ module Legion
           end
         end
 
-        def start_background_refresh!(jwks_url, interval: CACHE_TTL)
+        def start_background_refresh!(jwks_url, interval: nil, **)
+          interval ||= Legion::Settings[:crypt][:jwt][:jwks_cache_ttl]
           stop_background_refresh!
 
           @refresh_task = Concurrent::TimerTask.new(execution_interval: interval, run_now: false) do
@@ -75,7 +76,7 @@ module Legion
           @refresh_task = nil
         end
 
-        def clear_cache
+        def clear_cache!
           stop_background_refresh!
           @cache_mutex.synchronize { @cache = {} }
           log.info 'JWKS cache cleared'
@@ -90,7 +91,7 @@ module Legion
           keys = parse_jwks(parse_response(http_get(jwks_url)))
           entry = { keys: keys, fetched_at: Time.now }
           if requested_kid && (refreshing_miss || !keys.key?(requested_kid))
-            entry[:refresh_after] = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + MISS_REFRESH_COOLDOWN
+            entry[:refresh_after] = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Settings[:crypt][:jwt][:jwks_miss_refresh_cooldown]
           end
           cache_write(jwks_url, entry)
           log.info "JWKS fetched url=#{jwks_url} keys=#{keys.size}"
@@ -98,7 +99,7 @@ module Legion
         rescue StandardError => e
           if requested_kid
             entry = (previous || { keys: {}, fetched_at: nil }).merge(
-              error: e, refresh_after: ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + MISS_REFRESH_COOLDOWN
+              error: e, refresh_after: ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Settings[:crypt][:jwt][:jwks_miss_refresh_cooldown]
             )
             cache_write(jwks_url, entry)
           end
@@ -115,7 +116,7 @@ module Legion
         end
 
         def expired?(fetched_at)
-          fetched_at.nil? || Time.now - fetched_at > CACHE_TTL
+          fetched_at.nil? || Time.now - fetched_at > Legion::Settings[:crypt][:jwt][:jwks_cache_ttl]
         end
 
         def http_get(url)
@@ -125,8 +126,9 @@ module Legion
           http = Net::HTTP.new(uri.host, uri.port)
           http.use_ssl = true
           http.verify_mode = jwks_ssl_verify_mode
-          http.open_timeout = 10
-          http.read_timeout = 10
+          timeout = Legion::Settings[:crypt][:jwt][:jwks_timeout]
+          http.open_timeout = timeout
+          http.read_timeout = timeout
 
           request = Net::HTTP::Get.new(uri.request_uri)
           response = http.request(request)

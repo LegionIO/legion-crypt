@@ -14,13 +14,11 @@ module Legion
       class SvidRotation
         include Legion::Logging::Helper
 
-        DEFAULT_CHECK_INTERVAL = 60
-
         attr_reader :check_interval, :current_svid
 
-        def initialize(check_interval: DEFAULT_CHECK_INTERVAL, client: nil)
-          @check_interval = check_interval
-          @client         = client || WorkloadApiClient.new
+        def initialize(check_interval: nil, client: nil)
+          @check_interval = check_interval || Legion::Settings[:crypt][:spiffe][:rotation_check_interval]
+          @client         = client || Legion::Crypt::Spiffe::WorkloadApiClient.new
           @current_svid   = nil
           @issued_at      = nil
           @running        = false
@@ -46,7 +44,7 @@ module Legion
             handle_exception(e, level: :warn, operation: 'crypt.spiffe.svid_rotation.stop')
             nil
           end
-          @thread&.join(3)
+          @thread&.join(Legion::Settings[:crypt][:spiffe][:shutdown_join])
           if @thread&.alive?
             log.warn '[SPIFFE] SvidRotation thread did not stop within timeout'
           else
@@ -122,13 +120,13 @@ module Legion
         def interruptible_sleep(seconds)
           deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + seconds
           while @running && (remaining = deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)).positive?
-            sleep([remaining, 1.0].min)
+            sleep([remaining, Legion::Settings[:crypt][:spiffe][:poll_slice]].min)
           end
         end
 
         def renewal_window
           window = Legion::Settings.dig(:security, :spiffe, :renewal_window)
-          window = SVID_RENEWAL_RATIO if window.nil?
+          window = Legion::Settings[:crypt][:spiffe][:svid_renewal_ratio] if window.nil?
           unless window.is_a?(Numeric) && window.finite? && window >= 0 && window < 1
             raise ArgumentError, 'SVID renewal window must be finite and between zero and one (exclusive)'
           end

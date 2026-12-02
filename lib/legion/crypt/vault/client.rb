@@ -23,6 +23,62 @@ module Legion
       class HTTPClientError < HTTPError; end
       class HTTPServerError < HTTPError; end
 
+      # Decoded Vault response: the data payload plus lease metadata. `auth` is the
+      # Grant for login/renewal responses. Never renders its payload (inspect).
+      class Secret
+        attr_reader :data, :auth, :lease_id, :lease_duration
+
+        def self.decode(data:, **)
+          return nil if data.nil? || data.empty?
+
+          new(data: data)
+        end
+
+        def initialize(data:, **)
+          @data = data[:data]
+          @auth = Legion::Crypt::Vault::Grant.new(data: data[:auth]) unless data[:auth].nil?
+          @lease_id = data[:lease_id]
+          @lease_duration = data[:lease_duration]
+          @renewable = data[:renewable]
+        end
+
+        def renewable?
+          @renewable == true
+        end
+
+        def inspect
+          "#<#{self.class}>"
+        end
+      end
+
+      # The auth response of a Vault login/renewal: the grant this session holds.
+      class Grant
+        attr_reader :client_token, :accessor, :policies, :token_policies, :metadata,
+                    :lease_duration, :entity_id, :token_type, :orphan, :num_uses
+
+        def initialize(data:, **)
+          @client_token = data[:client_token]
+          @accessor = data[:accessor]
+          @policies = data[:policies]
+          @token_policies = data[:token_policies]
+          @metadata = data[:metadata]
+          @lease_duration = data[:lease_duration]
+          @renewable = data[:renewable]
+          @entity_id = data[:entity_id]
+          @token_type = data[:token_type]
+          @orphan = data[:orphan]
+          @num_uses = data[:num_uses]
+        end
+
+        def renewable?
+          @renewable == true
+        end
+
+        def inspect
+          "#<#{self.class}>"
+        end
+      end
+
       # Vault HTTP wrapper — a module mixed into its token-bearing host
       # (Vault::Session). It holds NO token state: each request takes its token
       # from `opts[:token]` when present, otherwise from the host's `token`
@@ -32,7 +88,8 @@ module Legion
       module Client
         include Legion::Logging::Helper
 
-        def vault_client_configure(address:, namespace: nil, timeout: 5, tls: {})
+        def vault_client_configure(address:, namespace: nil, timeout: nil, tls: {})
+          timeout ||= Legion::Settings[:crypt][:vault][:operation_timeout]
           @address = validate_address(address: address)
           @timeout = validate_timeout(timeout: timeout)
           @namespace = namespace
@@ -58,7 +115,7 @@ module Legion
         # Renew this host's own token. Returns the Secret; `.auth` is the new
         # grant (same token, extended TTL).
         def renew_own_token(**)
-          Secret.decode(data: put(path: 'auth/token/renew-self', body: {}, **))
+          Legion::Crypt::Vault::Secret.decode(data: put(path: 'auth/token/renew-self', body: {}, **))
         end
 
         # Revoke this host's own token.
@@ -107,13 +164,13 @@ module Legion
         end
 
         def logical_read(path:, **)
-          Secret.decode(data: request(method: :get, path: path, nil_on_not_found: true, **))
+          Legion::Crypt::Vault::Secret.decode(data: request(method: :get, path: path, nil_on_not_found: true, **))
         end
 
         def logical_write(path:, data:, **)
           response = put(path: path, body: data, **)
           log.info "Vault logical write completed path=#{path}"
-          Secret.decode(data: response)
+          Legion::Crypt::Vault::Secret.decode(data: response)
         end
 
         def logical_delete(path:, **)
@@ -125,19 +182,19 @@ module Legion
           response = request(method: :get, path: "#{kv_mount_name(mount)}/data/#{path}", nil_on_not_found: true, **)
           return nil if response.nil?
 
-          Secret.decode(data: response.merge(data: response.dig(:data, :data)))
+          Legion::Crypt::Vault::Secret.decode(data: response.merge(data: response.dig(:data, :data)))
         end
 
         def kv_write(mount:, path:, data:, **)
-          Secret.decode(data: put(path: "#{kv_mount_name(mount)}/data/#{path}", body: { data: data }, **))
+          Legion::Crypt::Vault::Secret.decode(data: put(path: "#{kv_mount_name(mount)}/data/#{path}", body: { data: data }, **))
         end
 
         def kv_read_metadata(mount:, path:, **)
-          Secret.decode(data: request(method: :get, path: "#{kv_mount_name(mount)}/metadata/#{path}", nil_on_not_found: true, **))
+          Legion::Crypt::Vault::Secret.decode(data: request(method: :get, path: "#{kv_mount_name(mount)}/metadata/#{path}", nil_on_not_found: true, **))
         end
 
         def sys_renew(lease_id:, **)
-          Secret.decode(data: put(path: 'sys/leases/renew', body: { lease_id: lease_id }, **))
+          Legion::Crypt::Vault::Secret.decode(data: put(path: 'sys/leases/renew', body: { lease_id: lease_id }, **))
         end
 
         def sys_revoke(lease_id:, **)
@@ -166,59 +223,6 @@ module Legion
             previous&.close
           end
           nil
-        end
-
-        class Secret
-          attr_reader :data, :auth, :lease_id, :lease_duration
-
-          def self.decode(data:, **)
-            return nil if data.nil? || data.empty?
-
-            new(data: data)
-          end
-
-          def initialize(data:, **)
-            @data = data[:data]
-            @auth = Auth.new(data: data[:auth]) unless data[:auth].nil?
-            @lease_id = data[:lease_id]
-            @lease_duration = data[:lease_duration]
-            @renewable = data[:renewable]
-          end
-
-          def renewable?
-            @renewable == true
-          end
-
-          def inspect
-            "#<#{self.class}>"
-          end
-        end
-
-        class Auth
-          attr_reader :client_token, :accessor, :policies, :token_policies, :metadata,
-                      :lease_duration, :entity_id, :token_type, :orphan, :num_uses
-
-          def initialize(data:, **)
-            @client_token = data[:client_token]
-            @accessor = data[:accessor]
-            @policies = data[:policies]
-            @token_policies = data[:token_policies]
-            @metadata = data[:metadata]
-            @lease_duration = data[:lease_duration]
-            @renewable = data[:renewable]
-            @entity_id = data[:entity_id]
-            @token_type = data[:token_type]
-            @orphan = data[:orphan]
-            @num_uses = data[:num_uses]
-          end
-
-          def renewable?
-            @renewable == true
-          end
-
-          def inspect
-            "#<#{self.class}>"
-          end
         end
 
         private

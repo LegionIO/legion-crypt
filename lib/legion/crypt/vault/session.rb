@@ -23,22 +23,10 @@ module Legion
         include Legion::Crypt::Vault::Client
         include Legion::Crypt::Vault::Leases
 
-        RENEWAL_RATIO = 0.75
-        MINT_BACKOFF_INITIAL = 30
-        MINT_BACKOFF_MAX = 600
-        RENEWAL_CHECK_INTERVAL = 5
-        # A renewal that does not push the expiry beyond the previous one by more
-        # than this much (seconds) means Vault refused to extend the token — it is
-        # at its effective maximum and the replacement handoff must start now.
-        RENEWAL_EXTENSION_EPSILON = 5
         MINIMUM_WAIT = 0.01
-        SWITCH_RETRY_MAX = 30
-        # How early the successor handoff begins before the token's hard deadline.
-        # Capped at a quarter of the max for short-TTL tokens.
-        HANDOFF_BUDGET = 300
-        # Vault's documented system max lease TTL — the effective maximum when a
-        # renewable token is capped by nothing (no explicit max, mount, or policy).
-        SYSTEM_MAX_LEASE_TTL = 32 * 24 * 3600
+        # Operational policy (renewal ratio, backoffs, check interval, handoff
+        # budget, extension epsilon) is registered under crypt.vault — see
+        # Legion::Crypt::Settings.vault.
         FAILURES = [IOError, SystemCallError, Timeout::Error, Faraday::Error,
                     Legion::Crypt::Vault::HTTPError].freeze
 
@@ -102,9 +90,9 @@ module Legion
           @successor_requested = false
           @rotation_unavailable = false
           @next_mint_attempt = 0
-          @mint_backoff = MINT_BACKOFF_INITIAL
+          @mint_backoff = Legion::Settings[:crypt][:vault][:mint_backoff_initial]
           @promotion_requested = false
-          @renew_backoff = MINT_BACKOFF_INITIAL
+          @renew_backoff = Legion::Settings[:crypt][:vault][:mint_backoff_initial]
           @next_renew_attempt = 0
           @renewal_capped = false
           @rotation_budget = 0
@@ -337,7 +325,7 @@ module Legion
             next unless data
 
             begin
-              ReferenceBindings.publish(name: name, data: data)
+              Legion::Crypt::Vault::ReferenceBindings.publish(name: name, data: data)
               outcome = trigger_reconnect(name)
               @state_mutex.synchronize { @lease_states[name] = outcome == true ? :switched : :uncertain }
               record_consumer_on(name, data) if outcome == true
@@ -396,9 +384,9 @@ module Legion
           data = lookup || {}
           lease_duration = data[:ttl] || config[:lease_duration] || 0
           renewable = data.key?(:renewable) ? data[:renewable] == true : config[:renewable] == true
-          Legion::Crypt::Vault::Client::Auth.new(data: { client_token:   token,
-                                                         lease_duration: lease_duration,
-                                                         renewable:      renewable })
+          Legion::Crypt::Vault::Grant.new(data: { client_token:   token,
+                                                  lease_duration: lease_duration,
+                                                  renewable:      renewable })
         end
 
         # Minted path: the token is fresh from auth, so a lookup failure is
@@ -422,19 +410,15 @@ module Legion
         # max_lease_ttl (sys/mounts), or the attached policies' max_ttl
         # (sys/policies/acl/:name) — taking the minimum. When nothing is capped,
         # the effective maximum is Vault's documented system default (32 days).
-        # The rotation maximum is what Vault tells us about THIS token, not config
-        # probes against sys/mounts or sys/policies (extra calls the token usually
-        # cannot make, and a guess at best): the explicit max from the lookup we
-        # already fetched, or Vault's documented system default. The real ceiling
-        # is observed at runtime — a renewal that stops extending the expiry, or
-        # the live expiry entering the rotation budget, starts the handoff.
+        # The rotation maximum is what Vault tells us about THIS token, and only
+        # that: the explicit max from the lookup we already fetched, or the grant's
+        # own duration. An UNcapped renewable token has no known maximum (nil) —
+        # assuming a system default would treat an assumption as this token's
+        # lifetime. The real ceiling is observed at runtime: a renewal that stops
+        # extending the expiry, or the live expiry entering the rotation budget,
+        # starts the handoff.
         def finalize_rotation_max(lookup)
-          max =
-            if @renewable
-              explicit_max_from(lookup) || SYSTEM_MAX_LEASE_TTL
-            else
-              @lease_duration
-            end
+          max = @renewable ? explicit_max_from(lookup) : @lease_duration
           max = max.to_f
           max = nil unless max.positive?
 
@@ -448,7 +432,8 @@ module Legion
             # static token): compact before comparing, and budget 0 when nothing
             # bounds the rotation.
             base = [max, @lease_duration].compact.min
-            @rotation_budget = base ? [HANDOFF_BUDGET, (base * 0.25)].min : 0
+            vault = Legion::Settings[:crypt][:vault]
+            @rotation_budget = base ? [vault[:handoff_budget], (base * vault[:rotation_budget_ratio])].min : 0
           end
         end
 
@@ -503,19 +488,19 @@ module Legion
           end
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.vault_session.maintenance_loop', cluster_name: label)
-          interruptible_sleep(RENEWAL_CHECK_INTERVAL)
+          interruptible_sleep(Legion::Settings[:crypt][:vault][:renewal_check_interval])
           retry if @state_mutex.synchronize { @running && !@stop && !@destroyed }
         end
 
         # One action per iteration, in priority order.
         def next_step
           if @state_mutex.synchronize { @dethroned && !@decayed }
-            return -> { destroy_everything!(deadline: monotonic_now + Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT) }
+            return -> { destroy_everything!(deadline: monotonic_now + Legion::Settings[:crypt][:vault][:shutdown_timeout]) }
           end
 
           if @state_mutex.synchronize { @dethroned && @decayed }
             mark_expired_lease_state
-            return -> { destroy_everything!(deadline: monotonic_now + Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT) } if terminal_state?
+            return -> { destroy_everything!(deadline: monotonic_now + Legion::Settings[:crypt][:vault][:shutdown_timeout]) } if terminal_state?
 
             return nil
           end
@@ -556,7 +541,7 @@ module Legion
             return false unless @renewable && !@rejected && @expires_at
 
             monotonic_now >= @next_renew_attempt &&
-              Time.now >= @expires_at - (@lease_duration * (1 - RENEWAL_RATIO))
+              Time.now >= @expires_at - (@lease_duration * (1 - Legion::Settings[:crypt][:vault][:renewal_ratio]))
           end
         end
 
@@ -580,9 +565,9 @@ module Legion
             # the deadline out is the signal to start the replacement handoff —
             # before the token expires, not after it dies.
             @renewal_capped = true if previous_expires && @expires_at &&
-                                      (@expires_at - previous_expires) <= RENEWAL_EXTENSION_EPSILON
+                                      (@expires_at - previous_expires) <= Legion::Settings[:crypt][:vault][:renewal_extension_epsilon]
             @rejected = false
-            @renew_backoff = MINT_BACKOFF_INITIAL
+            @renew_backoff = Legion::Settings[:crypt][:vault][:mint_backoff_initial]
             @next_renew_attempt = 0
           end
           Legion::Crypt::Vault.publish_grant_state(cluster_name: @cluster_name, session: self)
@@ -595,7 +580,7 @@ module Legion
           mark_token_rejected if e.is_a?(Legion::Crypt::Vault::HTTPClientError) && ![408, 429].include?(e.code)
           @state_mutex.synchronize do
             @next_renew_attempt = monotonic_now + @renew_backoff
-            @renew_backoff = [@renew_backoff * 2, MINT_BACKOFF_MAX].min
+            @renew_backoff = [@renew_backoff * 2, Legion::Settings[:crypt][:vault][:mint_backoff_max]].min
           end
         end
 
@@ -658,7 +643,7 @@ module Legion
           when true
             @state_mutex.synchronize do
               @successor_requested = true
-              @mint_backoff = MINT_BACKOFF_INITIAL
+              @mint_backoff = Legion::Settings[:crypt][:vault][:mint_backoff_initial]
               @next_mint_attempt = 0
             end
           when :config_error
@@ -666,7 +651,7 @@ module Legion
           else
             @state_mutex.synchronize do
               @next_mint_attempt = monotonic_now + @mint_backoff
-              @mint_backoff = [@mint_backoff * 2, MINT_BACKOFF_MAX].min
+              @mint_backoff = [@mint_backoff * 2, Legion::Settings[:crypt][:vault][:mint_backoff_max]].min
             end
           end
         end
@@ -706,9 +691,9 @@ module Legion
               @switch_next_attempt.delete(name)
             when :restored, :uncertain
               @switch_attempts[name] = (@switch_attempts[name] || 0) + 1
-              @switch_next_attempt[name] = monotonic_now + [2**[@switch_attempts[name], 5].min, SWITCH_RETRY_MAX].min
+              @switch_next_attempt[name] = monotonic_now + [2**[@switch_attempts[name], 5].min, Legion::Settings[:crypt][:vault][:switch_retry_max]].min
             else
-              @switch_next_attempt[name] = monotonic_now + RENEWAL_CHECK_INTERVAL
+              @switch_next_attempt[name] = monotonic_now + Legion::Settings[:crypt][:vault][:renewal_check_interval]
             end
             @wake.broadcast
           end
@@ -729,7 +714,7 @@ module Legion
             request_commit(forced: true)
           else
             Legion::Crypt::Vault.drop_candidate(cluster_name: @cluster_name, session: self)
-            destroy_everything!(deadline: monotonic_now + Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT)
+            destroy_everything!(deadline: monotonic_now + Legion::Settings[:crypt][:vault][:shutdown_timeout])
           end
         end
 
@@ -772,16 +757,17 @@ module Legion
             delays = lease_maintenance_delays
             delays << renewal_delay_now
             delays << next_role_delay(role)
-            (delays.min || RENEWAL_CHECK_INTERVAL).clamp(MINIMUM_WAIT, RENEWAL_CHECK_INTERVAL)
+            interval = Legion::Settings[:crypt][:vault][:renewal_check_interval]
+            (delays.min || interval).clamp(MINIMUM_WAIT, interval)
           end
         end
 
         def renewal_delay_now
-          return RENEWAL_CHECK_INTERVAL unless @renewable && !@rejected && @expires_at
+          return Legion::Settings[:crypt][:vault][:renewal_check_interval] unless @renewable && !@rejected && @expires_at
 
           now_mono = monotonic_now
           remaining = @expires_at - Time.now
-          delays = [remaining - (@lease_duration * (1 - RENEWAL_RATIO)), remaining]
+          delays = [remaining - (@lease_duration * (1 - Legion::Settings[:crypt][:vault][:renewal_ratio])), remaining]
           delays << (@next_renew_attempt - now_mono) if @next_renew_attempt.positive?
           delays.min
         end
@@ -796,14 +782,14 @@ module Legion
               delays << (deadline - (reauthable? ? @rotation_budget : 0) - now)
               delays << (@next_mint_attempt - now) if @next_mint_attempt.positive?
             end
-            delays.empty? ? RENEWAL_CHECK_INTERVAL : delays.min
+            delays.empty? ? Legion::Settings[:crypt][:vault][:renewal_check_interval] : delays.min
           when :candidate
             now = monotonic_now
             delays = @switch_next_attempt.values.map { |at| at - now }
             delays << (@issued_monotonic + @token_max_ttl - now) if @token_max_ttl
-            delays.empty? ? RENEWAL_CHECK_INTERVAL : delays.min
+            delays.empty? ? Legion::Settings[:crypt][:vault][:renewal_check_interval] : delays.min
           else
-            RENEWAL_CHECK_INTERVAL
+            Legion::Settings[:crypt][:vault][:renewal_check_interval]
           end
         end
 

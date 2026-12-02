@@ -428,27 +428,6 @@ RSpec.describe Legion::Crypt do
     stubs.get("/v1/rabbitmq/creds/#{role}") { json_response(data: body) }
   end
 
-  describe '.dynamic_rmq_creds?' do
-    it 'returns true when the setting is true' do
-      Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = true
-      expect(described_class.dynamic_rmq_creds?).to be(true)
-    ensure
-      Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = false
-    end
-
-    it 'returns false when the setting is false' do
-      Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = false
-      expect(described_class.dynamic_rmq_creds?).to be(false)
-    end
-
-    it 'returns false when the setting is absent' do
-      Legion::Settings[:crypt][:vault].delete(:dynamic_rmq_creds)
-      expect(described_class.dynamic_rmq_creds?).to be(false)
-    ensure
-      Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = false
-    end
-  end
-
   describe '.fetch_bootstrap_rmq_creds' do
     before do
       Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = true

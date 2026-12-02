@@ -6,7 +6,7 @@ require 'legion/crypt/vault/auth/jwt'
 RSpec.describe Legion::Crypt::Vault::Auth::JWT do
   let(:host) { double('session host') }
   let(:auth_response) do
-    Legion::Crypt::Vault::Client::Auth.new(data: { client_token: 'hvs.jwt-token', lease_duration: 3600, renewable: true,
+    Legion::Crypt::Vault::Grant.new(data: { client_token: 'hvs.jwt-token', lease_duration: 3600, renewable: true,
                                                    policies: %w[worker], metadata: { username: 'legion-worker' } })
   end
   let(:secret) { double('Secret', auth: auth_response) }

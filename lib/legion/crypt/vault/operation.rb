@@ -7,8 +7,9 @@ module Legion
   module Crypt
     module Vault
       module Operation
-        DEFAULT_TIMEOUT = 5
-        SHUTDOWN_TIMEOUT = 10
+        extend Legion::Logging::Helper
+
+        # The shutdown deadline is registered under crypt.vault.shutdown_timeout.
 
         def self.with_timeout(deadline: nil, **)
           timeout = Legion::Settings[:crypt][:vault][:operation_timeout]

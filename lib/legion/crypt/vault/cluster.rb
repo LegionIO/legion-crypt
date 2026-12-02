@@ -84,7 +84,7 @@ module Legion
           raise ArgumentError, "Vault cluster not configured: #{cluster_name.inspect}" unless config.is_a?(Hash)
 
           tls = Legion::Crypt::TLS.migrate_legacy(config[:tls] || {})
-          verify = %w[none mutual].include?(tls[:verify].to_s) ? tls[:verify].to_s : 'peer'
+          verify = %w[none mutual].include?(tls[:verify].to_s) ? tls[:verify].to_s : Legion::Settings[:crypt][:vault][:tls][:verify]
           namespace = config.key?(:namespace) ? config[:namespace] : Legion::Settings[:crypt][:vault][:vault_namespace]
 
           building = Thread.current[:legion_vault_tls_building] ||= []
@@ -110,9 +110,10 @@ module Legion
         private
 
         def resolve_vault_address(vault_settings:, **)
-          protocol = vault_settings[:protocol] || 'http'
-          address  = vault_settings[:address] || 'localhost'
-          port     = vault_settings[:port] || 8200
+          vault = Legion::Settings[:crypt][:vault]
+          protocol = vault_settings[:protocol] || vault[:protocol]
+          address  = vault_settings[:address] || vault[:address]
+          port     = vault_settings[:port] || vault[:port]
 
           if address.match?(%r{\Ahttps?://})
             uri = URI.parse(address)

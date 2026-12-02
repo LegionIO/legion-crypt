@@ -61,7 +61,7 @@ begin
             when '/v1/auth/token/lookup-self'
               Legion::JSON.dump({ ttl: 3600, renewable: true, explicit_max_ttl: 0, policies: [], path: '' })
             else
-              Legion::JSON.dump(data: {})
+              Legion::JSON.dump({ data: {} })
             end
           socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\n" \
                        "Connection: close\r\n\r\n#{body}")

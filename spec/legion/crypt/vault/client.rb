@@ -157,7 +157,7 @@ RSpec.describe Legion::Crypt::Vault::Client do
       end
       result = host.put(path: '/v1/auth/kerberos/login', body: body, headers: { 'Authorization' => 'Negotiate kerberos-ticket' })
       expect(result).to eq(auth: { client_token: 'kerberos-token', renewable: false })
-      expect(Legion::Crypt::Vault::Client::Secret.decode(data: result).auth).not_to be_renewable
+      expect(Legion::Crypt::Vault::Secret.decode(data: result).auth).not_to be_renewable
     end
 
     it 'escapes reserved characters and dot segments without flattening the path hierarchy' do

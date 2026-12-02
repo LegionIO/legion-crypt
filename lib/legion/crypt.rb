@@ -40,11 +40,11 @@ module Legion
 
       # --- Vault facade forwarding (public API surface) ---
 
-      def read(path, type = nil, cluster_name: nil)
+      def read(path, type = nil, cluster_name: nil, **)
         Legion::Crypt::Vault.read(path, type, cluster_name: cluster_name)
       end
 
-      def get(path, cluster_name: nil)
+      def get(path, cluster_name: nil, **)
         Legion::Crypt::Vault.get(path, cluster_name: cluster_name)
       end
 
@@ -52,11 +52,11 @@ module Legion
         Legion::Crypt::Vault.write(path, cluster_name: cluster_name, **hash)
       end
 
-      def delete(path, cluster_name: nil)
+      def delete(path, cluster_name: nil, **)
         Legion::Crypt::Vault.delete(path, cluster_name: cluster_name)
       end
 
-      def exist?(path, cluster_name: nil)
+      def exist?(path, cluster_name: nil, **)
         Legion::Crypt::Vault.exist?(path, cluster_name: cluster_name)
       end
 
@@ -129,7 +129,7 @@ module Legion
           log.debug 'Legion::Crypt start requested'
           if Legion::Settings[:crypt][:save_private_key]
             key = private_key
-            ::File.open('./legionio.key', ::File::WRONLY | ::File::CREAT, 0o600) do |file|
+            ::File.open(Legion::Settings[:crypt][:private_key_path], ::File::WRONLY | ::File::CREAT, 0o600) do |file|
               file.chmod(0o600)
               file.truncate(0)
               file.write(key.to_pem)
@@ -147,15 +147,11 @@ module Legion
         end
       end
 
-      def dynamic_rmq_creds?
-        Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] == true
-      end
-
       # Fetches the bootstrap RMQ credential under the active default session's token
       # and publishes it to the transport connection settings. The lease is owned by
       # that session (tracked for revocation); the identity swap retires it.
       def fetch_bootstrap_rmq_creds(**)
-        return unless vault_connected? && dynamic_rmq_creds?
+        return unless vault_connected? && Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] == true
 
         Legion::Settings.merge_settings('transport', Legion::Transport::Settings.default) if defined?(Legion::Transport::Settings)
 
@@ -189,7 +185,7 @@ module Legion
       # consumer, then retires the bootstrap lease. Raises when the switch is not
       # verified — the bootstrap lease is NOT revoked in that case.
       def swap_to_identity_creds(mode:, **)
-        return unless vault_connected? && dynamic_rmq_creds?
+        return unless vault_connected? && Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] == true
         return if mode == :lite
 
         session = Legion::Crypt::Vault.active_session(cluster_name: nil)
@@ -231,7 +227,7 @@ module Legion
           true
         end
 
-        deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT
+        deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Settings[:crypt][:vault][:shutdown_timeout]
         components = [
           [self, :stop_svid_rotation, { deadline: deadline }, false],
           [Legion::Crypt::Vault, :shutdown, { deadline: deadline }, true]
@@ -248,7 +244,7 @@ module Legion
 
       # --- JWT ---
 
-      def issue_token(payload = {}, ttl: nil, algorithm: nil)
+      def issue_token(payload = {}, ttl: nil, algorithm: nil, **)
         jwt = Legion::Settings[:crypt][:jwt]
         algo = algorithm || jwt[:default_algorithm]
         token_ttl = ttl || jwt[:default_ttl]
@@ -257,7 +253,7 @@ module Legion
         Legion::Crypt::JWT.issue(payload, signing_key: signing_key, algorithm: algo, ttl: token_ttl, issuer: jwt[:issuer])
       end
 
-      def verify_token(token, algorithm: nil)
+      def verify_token(token, algorithm: nil, **)
         jwt = Legion::Settings[:crypt][:jwt]
         algo = algorithm || jwt[:default_algorithm]
 

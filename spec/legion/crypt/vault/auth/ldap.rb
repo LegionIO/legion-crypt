@@ -6,7 +6,7 @@ require 'legion/crypt/vault/auth/ldap'
 RSpec.describe Legion::Crypt::Vault::Auth::LDAP do
   let(:host) { double('session host') }
   let(:auth_response) do
-    Legion::Crypt::Vault::Client::Auth.new(data: { client_token: 'hvs.ldap-token', lease_duration: 3600, renewable: true,
+    Legion::Crypt::Vault::Grant.new(data: { client_token: 'hvs.ldap-token', lease_duration: 3600, renewable: true,
                                                    policies: %w[admin], metadata: { username: 'mary@example.com' } })
   end
   let(:secret) { double('Secret', auth: auth_response) }

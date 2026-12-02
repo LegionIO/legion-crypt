@@ -93,7 +93,7 @@ module Legion
         def shutdown(deadline: nil, **)
           return true if slots.values.all? { |record| record.values_at(:active, :candidate, :retiring).compact.empty? }
 
-          deadline ||= ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT
+          deadline ||= ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Settings[:crypt][:vault][:shutdown_timeout]
           first = registry_mutex.synchronize do
             next true if @shutdown_started
 

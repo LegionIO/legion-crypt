@@ -27,7 +27,7 @@ module Legion
             spnego_token = obtain_spnego_token(service_principal: service_principal)
             data = host.put(path: kerberos[:auth_path], body: '{}',
                             headers: { 'Authorization' => "Negotiate #{spnego_token}" })
-            install_grant(Legion::Crypt::Vault::Client::Secret.decode(data: data))
+            install_grant(Legion::Crypt::Vault::Secret.decode(data: data))
           rescue Legion::Crypt::Vault::HTTPError => e
             raise AuthError, "Vault Kerberos auth failed: #{e.message}"
           end

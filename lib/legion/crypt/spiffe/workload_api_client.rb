@@ -27,15 +27,17 @@ module Legion
 
         # Handshake + settings frames required to open an HTTP/2 connection.
         HTTP2_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-        HTTP2_SETTINGS_FRAME = "\x00\x00\x00\x04\x00\x00\x00\x00\x00".b
+        # .b returns an UNFROZEN copy on this Ruby — freeze explicitly.
+        HTTP2_SETTINGS_FRAME = "\x00\x00\x00\x04\x00\x00\x00\x00\x00".b.freeze
 
-        CONNECT_TIMEOUT = 5
-        READ_TIMEOUT    = 10
-
-        def initialize(socket_path: nil, trust_domain: nil, allow_x509_fallback: nil)
+        # Connect/read budgets are registered under crypt.spiffe.
+        def initialize(socket_path: nil, trust_domain: nil, allow_x509_fallback: nil, connect_timeout: nil, read_timeout: nil)
+          spiffe = Legion::Settings[:crypt][:spiffe]
           @socket_path         = socket_path  || Legion::Crypt::Spiffe.socket_path
           @trust_domain        = trust_domain || Legion::Crypt::Spiffe.trust_domain
           @allow_x509_fallback = allow_x509_fallback.nil? ? Legion::Crypt::Spiffe.allow_x509_fallback? : allow_x509_fallback
+          @connect_timeout     = connect_timeout || spiffe[:connect_timeout]
+          @read_timeout        = read_timeout || spiffe[:read_timeout]
         end
 
         # Fetch an X.509 SVID from the SPIRE Workload API.
@@ -45,12 +47,12 @@ module Legion
           log.info("[SPIFFE] Fetching X.509 SVID from Workload API socket=#{@socket_path}")
           raw = call_workload_api(FETCH_X509_METHOD, '')
           parse_x509_svid_response(raw)
-        rescue WorkloadApiError, IOError, Errno::ENOENT, Errno::ECONNREFUSED, Errno::EPIPE => e
+        rescue Legion::Crypt::Spiffe::WorkloadApiError, IOError, Errno::ENOENT, Errno::ECONNREFUSED, Errno::EPIPE => e
           handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.fetch_x509_svid',
                            socket_path: @socket_path, fallback: @allow_x509_fallback)
           unless @allow_x509_fallback
             log.error("[SPIFFE] Workload API unavailable (#{e.message}); X.509 fallback disabled")
-            raise SvidError, "Failed to fetch X.509 SVID: #{e.message}"
+            raise Legion::Crypt::Spiffe::SvidError, "Failed to fetch X.509 SVID: #{e.message}"
           end
 
           log.warn("[SPIFFE] Workload API unavailable (#{e.message}); using self-signed fallback")
@@ -68,21 +70,21 @@ module Legion
           payload  = encode_jwt_request(audience)
           raw      = call_workload_api(FETCH_JWT_METHOD, payload)
           parse_jwt_svid_response(raw, audience)
-        rescue WorkloadApiError, IOError, Errno::ENOENT, Errno::ECONNREFUSED, Errno::EPIPE => e
+        rescue Legion::Crypt::Spiffe::WorkloadApiError, IOError, Errno::ENOENT, Errno::ECONNREFUSED, Errno::EPIPE => e
           handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.fetch_jwt_svid',
                            socket_path: @socket_path, audience: audience)
           log.warn("[SPIFFE] JWT SVID fetch failed (#{e.message})")
-          raise SvidError, "Failed to fetch JWT SVID for audience '#{audience}': #{e.message}"
+          raise Legion::Crypt::Spiffe::SvidError, "Failed to fetch JWT SVID for audience '#{audience}': #{e.message}"
         rescue StandardError => e
           handle_exception(e, level: :error, operation: 'crypt.spiffe.workload_api_client.fetch_jwt_svid',
                            socket_path: @socket_path, audience: audience)
           log.error("[SPIFFE] JWT SVID fetch failed: #{e.message}")
-          raise SvidError, "Failed to fetch JWT SVID for audience '#{audience}': #{e.message}"
+          raise Legion::Crypt::Spiffe::SvidError, "Failed to fetch JWT SVID for audience '#{audience}': #{e.message}"
         end
 
         # Returns true when the SPIRE agent socket exists and is reachable.
         def available?
-          with_socket_deadline(deadline: ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + CONNECT_TIMEOUT) do
+          with_socket_deadline(deadline: ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + @connect_timeout) do
             return false unless ::File.exist?(@socket_path)
 
             sock = UNIXSocket.new(@socket_path)
@@ -101,12 +103,12 @@ module Legion
         # One bounded request; response DATA frames may split a gRPC message.
         def call_workload_api(method_path, request_body)
           log.debug("[SPIFFE] Calling Workload API method=#{method_path}")
-          deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + READ_TIMEOUT
+          deadline = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + @read_timeout
           sock = nil
           with_socket_deadline(deadline: deadline) do
-            connect_deadline = [deadline, ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + CONNECT_TIMEOUT].min
+            connect_deadline = [deadline, ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + @connect_timeout].min
             with_socket_deadline(deadline: connect_deadline) do
-              raise WorkloadApiError, "SPIRE agent socket not found at '#{@socket_path}'" unless ::File.exist?(@socket_path)
+              raise Legion::Crypt::Spiffe::WorkloadApiError, "SPIRE agent socket not found at '#{@socket_path}'" unless ::File.exist?(@socket_path)
 
               sock = UNIXSocket.new(@socket_path)
               sock.write(HTTP2_PREFACE)
@@ -117,7 +119,7 @@ module Legion
             read_grpc_response(sock, deadline: deadline)
           end
         rescue Errno::EACCES => e
-          raise WorkloadApiError, "Cannot connect to SPIRE agent socket: #{e.message}"
+          raise Legion::Crypt::Spiffe::WorkloadApiError, "Cannot connect to SPIRE agent socket: #{e.message}"
         ensure
           close_workload_api_socket(sock, method_path) if sock
         end
@@ -132,11 +134,11 @@ module Legion
 
         def with_socket_deadline(deadline:, **, &)
           remaining = deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-          raise WorkloadApiError, 'Workload API operation timed out' unless remaining.positive?
+          raise Legion::Crypt::Spiffe::WorkloadApiError, 'Workload API operation timed out' unless remaining.positive?
 
           Timeout.timeout(remaining, &)
         rescue Timeout::Error
-          raise WorkloadApiError, 'Workload API operation timed out'
+          raise Legion::Crypt::Spiffe::WorkloadApiError, 'Workload API operation timed out'
         end
 
         # Build and send a minimal gRPC/HTTP2 HEADERS + DATA frame.
@@ -202,13 +204,14 @@ module Legion
         def read_grpc_response(sock, deadline:)
           buffer = ''.b
           message = ''.b
-          loop do
-            remaining = deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
-            raise WorkloadApiError, 'Workload API read timeout' unless remaining.positive?
+          eof = false
+          while (remaining = deadline - ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)).positive?
             next unless sock.wait_readable(remaining)
 
             chunk = sock.read_nonblock(4096, exception: false)
             next if chunk == :wait_readable
+
+            eof = true
             break if chunk.nil?
 
             buffer << chunk
@@ -216,7 +219,8 @@ module Legion
             return result unless result.nil?
           end
 
-          raise WorkloadApiError, 'No valid gRPC response received from Workload API'
+          raise Legion::Crypt::Spiffe::WorkloadApiError,
+                eof ? 'No valid gRPC response received from Workload API' : 'Workload API read timeout'
         end
 
         # Consume complete HTTP/2 frames and accumulate stream 1 DATA bytes.
@@ -235,7 +239,7 @@ module Legion
             if frame_type.zero? && stream_id == 1
               if flags.anybits?(0x08)
                 padding = buffer.getbyte(pos)
-                raise WorkloadApiError, 'Invalid padded HTTP/2 DATA frame' if frame_length.zero? || padding >= frame_length
+                raise Legion::Crypt::Spiffe::WorkloadApiError, 'Invalid padded HTTP/2 DATA frame' if frame_length.zero? || padding >= frame_length
 
                 pos += 1
                 frame_length -= padding + 1
@@ -245,7 +249,7 @@ module Legion
             pos = frame_end
             next if message.bytesize < 5
 
-            raise WorkloadApiError, 'Compressed gRPC responses are unsupported' unless message.getbyte(0).zero?
+            raise Legion::Crypt::Spiffe::WorkloadApiError, 'Compressed gRPC responses are unsupported' unless message.getbyte(0).zero?
 
             length = message.unpack1('N', offset: 1)
             return message.byteslice(5, length) if message.bytesize >= length + 5
@@ -282,22 +286,22 @@ module Legion
         #     bundle: bytes (field 4) — DER-encoded CA bundle
         def parse_x509_svid_response(raw)
           svid_bytes = extract_proto_field(raw, field_number: 1)
-          raise SvidError, 'Empty X.509 SVID response from Workload API' if svid_bytes.nil? || svid_bytes.empty?
+          raise Legion::Crypt::Spiffe::SvidError, 'Empty X.509 SVID response from Workload API' if svid_bytes.nil? || svid_bytes.empty?
 
           spiffe_id_str = extract_proto_string(svid_bytes, field_number: 1)
           cert_der      = extract_proto_bytes(svid_bytes, field_number: 2)
           key_der       = extract_proto_bytes(svid_bytes, field_number: 3)
           bundle_der    = extract_proto_bytes(svid_bytes, field_number: 4)
 
-          raise SvidError, 'X.509 SVID missing certificate data' if cert_der.nil? || cert_der.empty?
-          raise SvidError, 'X.509 SVID missing private key data' if key_der.nil? || key_der.empty?
+          raise Legion::Crypt::Spiffe::SvidError, 'X.509 SVID missing certificate data' if cert_der.nil? || cert_der.empty?
+          raise Legion::Crypt::Spiffe::SvidError, 'X.509 SVID missing private key data' if key_der.nil? || key_der.empty?
 
           cert       = OpenSSL::X509::Certificate.new(cert_der)
           key        = OpenSSL::PKey.read(key_der)
           bundle_pem = bundle_der ? OpenSSL::X509::Certificate.new(bundle_der).to_pem : nil
           spiffe_id  = Legion::Crypt::Spiffe.parse_id(spiffe_id_str)
 
-          X509Svid.new(
+          Legion::Crypt::Spiffe::X509Svid.new(
             spiffe_id:  spiffe_id,
             cert_pem:   cert.to_pem,
             key_pem:    key.private_to_pem,
@@ -307,7 +311,7 @@ module Legion
           )
         rescue OpenSSL::X509::CertificateError, OpenSSL::PKey::PKeyError => e
           handle_exception(e, level: :error, operation: 'crypt.spiffe.workload_api_client.parse_x509_svid_response')
-          raise SvidError, "Failed to parse X.509 SVID: #{e.message}"
+          raise Legion::Crypt::Spiffe::SvidError, "Failed to parse X.509 SVID: #{e.message}"
         end
 
         # Parse the raw protobuf bytes from FetchJWTSVIDResponse into a JwtSvid.
@@ -317,17 +321,17 @@ module Legion
         #     svid: string (field 2) — the JWT token
         def parse_jwt_svid_response(raw, audience)
           svid_bytes = extract_proto_field(raw, field_number: 1)
-          raise SvidError, 'Empty JWT SVID response from Workload API' if svid_bytes.nil? || svid_bytes.empty?
+          raise Legion::Crypt::Spiffe::SvidError, 'Empty JWT SVID response from Workload API' if svid_bytes.nil? || svid_bytes.empty?
 
           spiffe_id_str = extract_proto_string(svid_bytes, field_number: 1)
           token         = extract_proto_string(svid_bytes, field_number: 2)
 
-          raise SvidError, 'JWT SVID missing token' if token.nil? || token.empty?
+          raise Legion::Crypt::Spiffe::SvidError, 'JWT SVID missing token' if token.nil? || token.empty?
 
           expiry    = extract_jwt_expiry(token)
           spiffe_id = Legion::Crypt::Spiffe.parse_id(spiffe_id_str)
 
-          JwtSvid.new(
+          Legion::Crypt::Spiffe::JwtSvid.new(
             spiffe_id: spiffe_id,
             token:     token,
             audience:  audience,
@@ -345,15 +349,17 @@ module Legion
         # The Subject CN is a plain workload name (no URI) so OpenSSL parses cleanly.
         def self_signed_fallback
           log.info("[SPIFFE] Generating self-signed fallback SVID trust_domain=#{@trust_domain}")
+          spiffe_settings = Legion::Settings[:crypt][:spiffe]
+          workload_id     = Legion::Settings.dig(:security, :spiffe, :workload_id) || spiffe_settings[:fallback_workload_id]
           key  = OpenSSL::PKey::EC.generate('prime256v1')
           cert = OpenSSL::X509::Certificate.new
           cert.version    = 2
           cert.serial     = OpenSSL::BN.rand(128)
           cert.not_before = Time.now
-          cert.not_after  = Time.now + 3600
+          cert.not_after  = Time.now + spiffe_settings[:fallback_ttl]
 
-          spiffe_id_str = "#{SPIFFE_SCHEME}://#{@trust_domain}/workload/legion"
-          subject         = OpenSSL::X509::Name.parse('/CN=legion-fallback-svid')
+          spiffe_id_str = "#{SPIFFE_SCHEME}://#{@trust_domain}#{workload_id}"
+          subject         = OpenSSL::X509::Name.parse("/CN=#{spiffe_settings[:fallback_common_name]}")
           cert.subject    = subject
           cert.issuer     = subject
           cert.public_key = key
@@ -363,7 +369,7 @@ module Legion
           cert.add_extension(ext_factory.create_extension('basicConstraints', 'CA:FALSE', true))
           cert.sign(key, OpenSSL::Digest.new('SHA256'))
 
-          X509Svid.new(
+          Legion::Crypt::Spiffe::X509Svid.new(
             spiffe_id:  Legion::Crypt::Spiffe.parse_id(spiffe_id_str),
             cert_pem:   cert.to_pem,
             key_pem:    key.private_to_pem,
@@ -385,6 +391,8 @@ module Legion
           pos = 0
           while pos < bytes.bytesize
             tag, consumed = decode_varint(bytes, pos)
+            break if consumed.zero? # Truncated varint — malformed, stop (no advance)
+
             pos          += consumed
             wire_type     = tag & 0x07
             field         = tag >> 3
@@ -392,9 +400,13 @@ module Legion
             case wire_type
             when 0 # varint — skip
               _, consumed = decode_varint(bytes, pos)
-              pos        += consumed
+              break if consumed.zero? # Truncated varint — malformed, stop (no advance)
+
+              pos += consumed
             when 2 # length-delimited
               len, consumed = decode_varint(bytes, pos)
+              break if consumed.zero? # Truncated varint — malformed, stop (no advance)
+
               pos          += consumed
               data          = bytes.byteslice(pos, len)
               pos          += len
@@ -428,23 +440,30 @@ module Legion
           byte.nil? ? [result, 0] : [result, current - start]
         end
 
-        # Extract the `exp` claim from the JWT payload without verifying the signature.
+        # Extract the `exp` claim from the JWT payload without verifying the
+        # signature. FAILS CLOSED: a missing or unparseable exp means the SVID's
+        # lifetime is unknown, and an unknown lifetime is not an hour of credit.
         def extract_jwt_expiry(token)
           parts = token.split('.')
-          return Time.now + 3600 unless parts.length >= 2
+          raise Legion::Crypt::Spiffe::SvidError, 'JWT SVID is malformed (missing payload segment)' unless parts.length >= 2
 
-          payload_json = Base64.urlsafe_decode64("#{parts[1]}==")
+          segment = parts[1]
+          payload_json = Base64.urlsafe_decode64(segment + ('=' * ((4 - (segment.length % 4)) % 4)))
           claims = begin
-            Legion::JSON.parse(payload_json)
+            Legion::JSON.load(payload_json)
           rescue StandardError => e
             handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.extract_jwt_expiry')
-            {}
+            raise Legion::Crypt::Spiffe::SvidError, 'JWT SVID payload is not valid JSON'
           end
-          exp = claims['exp'] || claims[:exp]
-          exp ? Time.at(exp.to_i) : Time.now + 3600
+          exp = claims[:exp]
+          raise Legion::Crypt::Spiffe::SvidError, 'JWT SVID has no exp claim' unless exp
+
+          Time.at(exp.to_i)
+        rescue Legion::Crypt::Spiffe::SvidError
+          raise
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'crypt.spiffe.workload_api_client.extract_jwt_expiry')
-          Time.now + 3600
+          raise Legion::Crypt::Spiffe::SvidError, "failed to extract JWT SVID expiry: #{e.message}"
         end
       end
     end

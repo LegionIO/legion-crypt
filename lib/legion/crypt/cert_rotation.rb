@@ -8,14 +8,13 @@ module Legion
     class CertRotation
       include Legion::Logging::Helper
 
-      DEFAULT_CHECK_INTERVAL = 43_200 # 12 hours
       MINIMUM_SLEEP = 0.01
-      INITIAL_RETRY_DELAY = 1
-      MAX_RETRY_DELAY = 60
+      # Check interval and retry bounds are registered under crypt.mtls.
 
       attr_reader :check_interval, :current_cert, :issued_at
 
-      def initialize(check_interval: DEFAULT_CHECK_INTERVAL)
+      def initialize(check_interval: nil, **)
+        check_interval ||= Legion::Settings[:crypt][:mtls][:rotation_check_interval]
         unless check_interval.is_a?(Numeric) && check_interval.finite? && check_interval.positive?
           raise ArgumentError, 'Certificate check interval must be finite and positive'
         end
@@ -28,7 +27,7 @@ module Legion
         @mutex          = Mutex.new
         @wake          = ConditionVariable.new
         @generation    = 0
-        @retry_delay   = INITIAL_RETRY_DELAY
+        @retry_delay   = Legion::Settings[:crypt][:mtls][:rotation_retry_initial]
         @next_attempt  = 0
       end
 
@@ -46,14 +45,14 @@ module Legion
         log.info('[mTLS] CertRotation started')
       end
 
-      def stop(deadline: nil)
+      def stop(deadline: nil, **)
         thread = @mutex.synchronize do
           @running = false
           @generation += 1
           @wake.broadcast
           @thread
         end
-        deadline ||= ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT
+        deadline ||= ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + Legion::Settings[:crypt][:vault][:shutdown_timeout]
         Legion::Crypt::Vault::Operation.with_timeout(deadline: deadline) { thread.join } if thread && thread != Thread.current
         @mutex.synchronize { @thread = nil if @thread.equal?(thread) && !thread&.alive? }
         log.info('[mTLS] CertRotation stopped')
@@ -65,7 +64,7 @@ module Legion
         @mutex.synchronize { (@running && @thread&.alive?) || false }
       end
 
-      def rotate!(generation: nil)
+      def rotate!(generation: nil, **)
         generation ||= @mutex.synchronize { @generation }
         new_cert = Legion::Crypt::Vault::Operation.with_timeout { Legion::Crypt::Mtls.issue_cert(common_name: node_common_name) }
         issued_at = Time.now
@@ -76,7 +75,7 @@ module Legion
 
           @current_cert = new_cert
           @issued_at = issued_at
-          @retry_delay = INITIAL_RETRY_DELAY
+          @retry_delay = Legion::Settings[:crypt][:mtls][:rotation_retry_initial]
           @next_attempt = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + MINIMUM_SLEEP
           @wake.broadcast
           true
@@ -118,7 +117,7 @@ module Legion
               next unless @running && generation == @generation
 
               @next_attempt = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC) + @retry_delay
-              @retry_delay = [@retry_delay * 2, MAX_RETRY_DELAY].min
+              @retry_delay = [@retry_delay * 2, Legion::Settings[:crypt][:mtls][:rotation_retry_max]].min
             end
           end
         end
@@ -143,7 +142,7 @@ module Legion
 
       def node_common_name
         name = Legion::Settings.dig(:client, :name)
-        name.nil? ? 'legion.internal' : name
+        name.nil? ? Legion::Settings[:crypt][:mtls][:fallback_common_name] : name
       end
 
       def emit_rotated_event(cert)

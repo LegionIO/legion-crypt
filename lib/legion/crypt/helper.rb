@@ -3,6 +3,8 @@
 module Legion
   module Crypt
     module Helper
+      extend Legion::Logging::Helper
+
       def vault_namespace
         @vault_namespace ||= derive_vault_namespace
       end

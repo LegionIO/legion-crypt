@@ -33,7 +33,7 @@ module Legion
           raise
         end
 
-        def verify(message, signature, public_key_bytes)
+        def verify(message, signature, public_key_bytes, **)
           verify_key = ::Ed25519::VerifyKey.new(public_key_bytes)
           verify_key.verify(signature, message)
           log.debug 'Ed25519 verify success'
@@ -46,7 +46,7 @@ module Legion
           raise
         end
 
-        def store_keypair(agent_id:, keypair: nil)
+        def store_keypair(agent_id:, keypair: nil, **)
           keypair ||= generate_keypair
           log.info "Ed25519 storing keypair for agent #{agent_id}"
           Legion::Crypt.write(
