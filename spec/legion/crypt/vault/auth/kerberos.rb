@@ -4,7 +4,7 @@ require 'spec_helper'
 require 'legion/crypt/vault/auth/kerberos'
 
 RSpec.describe Legion::Crypt::Vault::Auth::Kerberos do
-  let(:client) { double('Vault client') }
+  let(:host) { double('session host') }
   let(:raw_response) do
     { auth: { client_token: 'hvs.krb-token', lease_duration: 3600, renewable: true,
               policies: %w[admin], metadata: { username: 'mitch@EXAMPLE.COM' } } }
@@ -25,46 +25,46 @@ RSpec.describe Legion::Crypt::Vault::Auth::Kerberos do
   end
 
   it 'sends the SPNEGO token as the Authorization header and stores the grant' do
-    expect(client).to receive(:put)
+    expect(host).to receive(:put)
       .with(path: 'auth/kerberos/login', body: '{}', headers: { 'Authorization' => 'Negotiate spnego-token' })
       .and_return(raw_response)
 
-    auth.authenticate(client: client)
+    auth.authenticate(host: host)
 
     expect(auth.grant.client_token).to eq('hvs.krb-token')
     expect(auth.grant.metadata[:username]).to eq('mitch@EXAMPLE.COM')
   end
 
   it 'raises AuthError when the service principal is not configured' do
-    allow(client).to receive(:put)
+    allow(host).to receive(:put)
     Legion::Settings[:crypt][:vault][:clusters][:primary][:kerberos] = { service_principal: nil }
 
-    expect { auth.authenticate(client: client) }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
+    expect { auth.authenticate(host: host) }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
   end
 
   it 'raises GemMissingError when the SPNEGO helper is unavailable' do
     allow(auth).to receive(:spnego_available?).and_return(false)
 
-    expect { auth.authenticate(client: client) }.to raise_error(Legion::Crypt::Vault::Auth::Kerberos::GemMissingError)
+    expect { auth.authenticate(host: host) }.to raise_error(Legion::Crypt::Vault::Auth::Kerberos::GemMissingError)
   end
 
   it 'raises AuthError when the exchange returns no auth data' do
-    allow(client).to receive(:put).and_return({ auth: nil })
+    allow(host).to receive(:put).and_return({ auth: nil })
 
-    expect { auth.authenticate(client: client) }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
+    expect { auth.authenticate(host: host) }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
   end
 
   it 'wraps a Vault HTTP client error in AuthError' do
-    allow(client).to receive(:put).and_raise(Legion::Crypt::Vault::HTTPClientError.new(code: 403))
+    allow(host).to receive(:put).and_raise(Legion::Crypt::Vault::HTTPClientError.new(code: 403))
 
-    expect { auth.authenticate(client: client) }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
+    expect { auth.authenticate(host: host) }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
   end
 
   it 're-runs the ticket-cache exchange on reauth' do
-    expect(client).to receive(:put).twice.and_return(raw_response)
+    expect(host).to receive(:put).twice.and_return(raw_response)
 
-    auth.authenticate(client: client)
-    auth.reauth(client: client)
+    auth.authenticate(host: host)
+    auth.reauth(host: host)
 
     expect(auth.grant.client_token).to eq('hvs.krb-token')
   end

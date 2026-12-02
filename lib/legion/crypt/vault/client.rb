@@ -22,65 +22,107 @@ module Legion
       class HTTPClientError < HTTPError; end
       class HTTPServerError < HTTPError; end
 
-      class Client
-        CONNECTION_ATTRIBUTES = %i[address ssl_verify ca cert key timeout].freeze
-
-        attr_reader(*CONNECTION_ATTRIBUTES, :logical, :sys, :auth_token, :token)
-        attr_accessor :namespace
-
-        def initialize(address:, token: nil, namespace: nil, tls: {}, timeout: 5, **)
+      # Vault HTTP wrapper — a module mixed into its token-bearing host
+      # (Vault::Session). It holds NO token state: each request takes its token
+      # from `opts[:token]` when present, otherwise from the host's `token`
+      # (the session is the token's single home). The host supplies the
+      # connection configuration via vault_client_configure and may supply a
+      # lifecycle guard (`destroyed?`) that refuses requests after shutdown.
+      module Client
+        def vault_client_configure(address:, namespace: nil, timeout: 5, tls: {})
           @address = validate_address(address: address)
           @timeout = validate_timeout(timeout: timeout)
-          @token = token
           @namespace = namespace
           @ssl_verify = tls[:verify] != false && tls[:verify].to_s != 'none'
           @ca = tls[:ca]
           @cert = tls[:cert]
           @key = tls[:key]
-          @mutex = Mutex.new
-          @retired = false
-          @logical = Logical.new(client: self)
-          @sys = Sys.new(client: self)
-          @auth_token = AuthToken.new(client: self)
+          @connection = nil
+          @vault_connection_mutex = Mutex.new
+          self
         end
 
-        CONNECTION_ATTRIBUTES.each do |attribute|
-          define_method(:"#{attribute}=") do |value|
-            value = validate_address(address: value) if attribute == :address
-            value = validate_timeout(timeout: value) if attribute == :timeout
-            @mutex.synchronize do
-              return value if instance_variable_get(:"@#{attribute}") == value
+        attr_reader :address, :namespace, :timeout
 
-              previous = @connection
-              @connection = nil
-              instance_variable_set(:"@#{attribute}", value)
-              previous&.close
-            end
-            value
-          end
+        def logical
+          @logical ||= Logical.new(host: self)
         end
 
-        def token=(value)
-          @mutex.synchronize do
-            raise IOError, 'Vault client has been shut down' if @retired
-
-            @token = value
-          end
+        def sys
+          @sys ||= Sys.new(host: self)
         end
 
         def kv(mount:, **)
-          KV.new(client: self, mount: mount)
+          KV.new(host: self, mount: mount)
         end
 
         def put(path:, body:, headers: {}, **)
-          request(method: :put, path: path, body: body, headers: headers) || {}
+          request(method: :put, path: path, body: body, headers: headers, **) || {}
         end
 
-        def request(method:, path:, body: nil, headers: {}, nil_on_not_found: false, **)
-          connection, request_headers, address = @mutex.synchronize do
-            raise IOError, 'Vault client has been shut down' if @retired
+        # --- named operations (what sessions and the facade call) ---
+        # Each is a real implementation against the wire; the endpoint accessors
+        # below (logical/sys/kv) remain the documented vault_client surface.
 
-            [@connection ||= build_connection, vault_headers(headers: headers), @address]
+        # Renew this host's own token. Returns the Secret; `.auth` is the new
+        # grant (same token, extended TTL).
+        def renew_own_token(**)
+          Secret.decode(data: put(path: 'auth/token/renew-self', body: {}, **))
+        end
+
+        # Revoke this host's own token.
+        def revoke_own_token(**)
+          put(path: 'auth/token/revoke-self', body: {}, **)
+          true
+        end
+
+        # Raw lookup-self data: `ttl`, `renewable`, `explicit_max_ttl` (0 when the
+        # token has no explicit maximum). Takes its token from `opts[:token]` —
+        # the host may not have one installed yet.
+        def token_lookup(token: nil, **)
+          request(method: :get, path: 'auth/token/lookup-self', nil_on_not_found: true, token: token, **)
+        end
+
+        # sys/health: initialized and healthy. Standby codes (429 standby, 472 DR
+        # secondary, 473 performance standby) mean healthy-but-not-active: true.
+        def health_initialized?(**)
+          data = request(method: :get, path: 'sys/health', **)
+          data.is_a?(Hash) && data[:initialized] == true
+        rescue Legion::Crypt::Vault::HTTPError => e
+          return true if [429, 472, 473].include?(e.code)
+
+          raise
+        end
+
+        # Mounted secrets/auth engines, keyed by mount name.
+        def mounts(**)
+          request(method: :get, path: 'sys/mounts', **).fetch(:data)
+        end
+
+        # Max TTL (seconds) an attached policy imposes, or nil when the policy is
+        # uncapped or unreadable (tokens without sys read capability are common —
+        # 403/404 are expected outcomes of this best-effort probe, not errors).
+        def policy_max_ttl(name)
+          data = request(method: :get, path: "sys/policies/acl/#{name}")
+          ns = data.is_a?(Hash) ? data[:max_ttl].to_i : 0
+          ns.positive? ? ns / 1_000_000_000 : nil
+        rescue Legion::Crypt::Vault::HTTPClientError => e
+          raise if e.code != 403 && e.code != 404
+
+          nil
+        rescue StandardError => e
+          handle_exception(e, level: :warn, operation: 'crypt.vault_client.policy_max_ttl')
+          nil
+        end
+
+        # --- endpoint accessors (documented vault_client surface) ---
+
+        def request(method:, path:, body: nil, headers: {}, nil_on_not_found: false, **opts)
+          raise IOError, 'Vault session has been shut down' if respond_to?(:destroyed?) && destroyed?
+
+          request_token = opts.fetch(:token) { host_token }
+          connection, request_headers, address = @vault_connection_mutex.synchronize do
+            [@connection ||= build_connection, vault_headers(headers: headers, token: request_token), @address]
           end
           payload = body.is_a?(String) || body.nil? ? body : Legion::JSON.dump(body)
           response = connection.run_request(method, request_path(path: path), payload, request_headers)
@@ -89,9 +131,8 @@ module Legion
           decode_response(response: response, address: address)
         end
 
-        def shutdown
-          @mutex.synchronize do
-            @retired = true
+        def vault_client_shutdown
+          @vault_connection_mutex.synchronize do
             previous = @connection
             @connection = nil
             previous&.close
@@ -99,25 +140,21 @@ module Legion
           nil
         end
 
-        def inspect
-          "#<#{self.class}>"
-        end
-
         class Logical
-          def initialize(client:, **)
-            @client = client
+          def initialize(host:, **)
+            @host = host
           end
 
           def read(path:, **)
-            Secret.decode(data: @client.request(method: :get, path: path, nil_on_not_found: true))
+            Secret.decode(data: @host.request(method: :get, path: path, nil_on_not_found: true, **))
           end
 
           def write(path:, data:, **)
-            Secret.decode(data: @client.put(path: path, body: data))
+            Secret.decode(data: @host.put(path: path, body: data, **))
           end
 
           def delete(path:, **)
-            @client.request(method: :delete, path: path)
+            @host.request(method: :delete, path: path, **)
             true
           end
         end
@@ -133,64 +170,49 @@ module Legion
             end
           end
 
-          def initialize(client:, **)
-            @client = client
+          def initialize(host:, **)
+            @host = host
           end
 
           def health_status
-            HealthStatus.new(data: @client.request(method: :get, path: 'sys/health'))
+            HealthStatus.new(data: @host.request(method: :get, path: 'sys/health'))
           end
 
           def mounts
-            @client.request(method: :get, path: 'sys/mounts').fetch(:data)
+            @host.request(method: :get, path: 'sys/mounts').fetch(:data)
           end
 
           def renew(lease_id:, **)
-            Secret.decode(data: @client.put(path: 'sys/leases/renew', body: { lease_id: lease_id }))
+            Secret.decode(data: @host.put(path: 'sys/leases/renew', body: { lease_id: lease_id }, **))
           end
 
           def revoke(lease_id:, **)
-            @client.put(path: 'sys/leases/revoke', body: { lease_id: lease_id })
-            true
-          end
-        end
-
-        class AuthToken
-          def initialize(client:, **)
-            @client = client
-          end
-
-          def renew_self
-            Secret.decode(data: @client.put(path: 'auth/token/renew-self', body: {}))
-          end
-
-          def revoke_self
-            @client.put(path: 'auth/token/revoke-self', body: {})
+            @host.put(path: 'sys/leases/revoke', body: { lease_id: lease_id }, **)
             true
           end
         end
 
         class KV
-          def initialize(client:, mount:, **)
-            @client = client
+          def initialize(host:, mount:, **)
+            @host = host
             mount = mount.to_s
             first = mount.index(%r{[^/]})
             @mount = first ? mount[first..mount.rindex(%r{[^/]})] : ''
           end
 
           def read(path:, **)
-            response = @client.request(method: :get, path: "#{@mount}/data/#{path}", nil_on_not_found: true)
+            response = @host.request(method: :get, path: "#{@mount}/data/#{path}", nil_on_not_found: true, **)
             return nil if response.nil?
 
             Secret.decode(data: response.merge(data: response.dig(:data, :data)))
           end
 
           def write(path:, data:, **)
-            Secret.decode(data: @client.put(path: "#{@mount}/data/#{path}", body: { data: data }))
+            Secret.decode(data: @host.put(path: "#{@mount}/data/#{path}", body: { data: data }, **))
           end
 
           def read_metadata(path:, **)
-            Secret.decode(data: @client.request(method: :get, path: "#{@mount}/metadata/#{path}", nil_on_not_found: true))
+            Secret.decode(data: @host.request(method: :get, path: "#{@mount}/metadata/#{path}", nil_on_not_found: true, **))
           end
         end
 
@@ -249,6 +271,10 @@ module Legion
 
         private
 
+        def host_token
+          respond_to?(:token) ? token : nil
+        end
+
         def validate_address(address:, **)
           uri = URI.parse(address.to_s)
           unless uri.is_a?(URI::HTTP) && uri.host && !uri.userinfo && !uri.query && !uri.fragment
@@ -267,12 +293,12 @@ module Legion
           seconds
         end
 
-        def vault_headers(headers:, **)
+        def vault_headers(headers:, token:, **)
           result = Faraday::Utils::Headers.new('Accept' => 'application/json', 'Content-Type' => 'application/json')
           result.update(headers)
           result.delete('X-Vault-Token')
           result.delete('X-Vault-Namespace')
-          result['X-Vault-Token'] = @token unless @token.nil?
+          result['X-Vault-Token'] = token unless token.nil?
           result['X-Vault-Namespace'] = @namespace unless @namespace.nil?
           result
         end

@@ -4,10 +4,21 @@ require 'spec_helper'
 require 'tmpdir'
 
 require 'legion/crypt'
-# require 'legion/transport'
-# Legion::Transport::Connection.setup
+require 'legion/transport/settings'
 
 RSpec.describe Legion::Crypt do
+  # Registry cleanup: destroy any live session and reset the one-shot Vault
+  # shutdown latch so each example starts from a clean Vault lifecycle.
+  after do
+    Legion::Crypt::Vault.slots.each_value do |record|
+      record.values_at(:active, :candidate, :retiring).compact.each do |session|
+        session.destroy_everything!(deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2)
+      end
+    end
+    Legion::Crypt::Vault.slots.clear
+    Legion::Crypt::Vault.instance_variable_set(:@shutdown_started, false)
+  end
+
   describe 'private key persistence' do
     let(:configuration) do
       Legion::Crypt::Settings.default.merge(save_private_key: true, vault: Legion::Crypt::Settings.vault.merge(token: nil))
@@ -89,20 +100,38 @@ RSpec.describe Legion::Crypt do
     before { Legion::Settings.set_prop(:crypt, Legion::Crypt::Settings.default) }
 
     context 'when Vault is available' do
-      let(:logical) { double('logical') }
+      let(:stubs) { Faraday::Adapter::Test::Stubs.new }
+
+      def kv_response(data: {}, status: 200)
+        [status, { 'Content-Type' => 'application/json' }, data.empty? ? '' : Legion::JSON.dump(data)]
+      end
 
       before do
-        allow(described_class).to receive(:vault_client).and_return(double('core Vault client', logical: logical, namespace: nil))
-        allow(logical).to receive(:delete).and_return(true)
+        allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+          original.call(**options) do |builder|
+            configure.call(builder)
+            builder.adapter :test, stubs
+          end
+        end
+        stubs.get('/v1/sys/health') { kv_response(data: { initialized: true, sealed: false }) }
+        stubs.get('/v1/auth/token/lookup-self') do
+          kv_response(data: { ttl: 3600, renewable: true, explicit_max_ttl: 0, policies: [], path: '' })
+        end
+        Legion::Settings[:crypt][:vault][:token] = 'fixture-token'
+        Legion::Crypt::Vault.start
       end
 
       it 'removes a previously readable Vault secret' do
         path = 'secret/data/legion/workers/w-1/entra'
         store = { path => { token: 'secret' } }
-        allow(logical).to receive(:delete) { |path:| store.delete(path) }
-        allow(logical).to receive(:read) do |path:|
-          double('Secret', data: store[path], lease_id: nil) if store.key?(path)
+        stubs.get("/v1/#{path}") do
+          store.key?(path) ? kv_response(data: { data: store[path] }) : kv_response(status: 404)
         end
+        stubs.delete("/v1/#{path}") do
+          store.delete(path)
+          kv_response
+        end
+
         expect(described_class.read(path)).to eq(token: 'secret')
         expect(described_class.delete(path)).to include(success: true)
         expect(described_class.read(path)).to be_nil
@@ -149,94 +178,101 @@ RSpec.describe Legion::Crypt do
     let(:configuration) do
       Legion::Crypt::Settings.default.merge(save_private_key: false, vault: Legion::Crypt::Settings.vault.merge(token: nil))
     end
+    let(:stubs) { Faraday::Adapter::Test::Stubs.new }
+
+    def kv_response(data: {}, status: 200)
+      [status, { 'Content-Type' => 'application/json' }, data.empty? ? '' : Legion::JSON.dump(data)]
+    end
+
+    def stub_boot_wire
+      stubs.get('/v1/sys/health') { kv_response(data: { initialized: true, sealed: false }) }
+      stubs.get('/v1/auth/token/lookup-self') do
+        kv_response(data: { ttl: 3600, renewable: true, explicit_max_ttl: 0, policies: [], path: '' })
+      end
+    end
 
     before do
       described_class.shutdown
       Legion::Settings.set_prop(:crypt, configuration)
+      allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+        original.call(**options) do |builder|
+          configure.call(builder)
+          builder.adapter :test, stubs
+        end
+      end
+      stub_boot_wire
     end
 
     after { described_class.shutdown }
 
     it 'completes cleanup and permits restart after a session revocation fails' do
-      revoked = []
-      cancelled = []
-      stopped = []
-      sys = double('Vault sys')
-      allow(described_class).to receive(:vault_client).and_return(double('core Vault client', sys: sys))
-      allow(sys).to receive(:revoke) do |lease_id:|
-        raise 'revoke unavailable' if lease_id == 'broken'
-
-        revoked << lease_id
-      end
-      renewer = double('legacy renewer')
-      rotation = double('SVID rotation')
-      allow(renewer).to receive(:cancel) { cancelled << true }
-      allow(rotation).to receive(:stop) { stopped << true }
-
-      described_class.start
-      described_class.instance_variable_set(:@renewer, renewer)
-      described_class.instance_variable_set(:@svid_rotation, rotation)
-      described_class.add_session(path: 'broken')
-      described_class.add_session(path: 'healthy')
-      described_class.shutdown
-      expect(revoked).to eq(['healthy'])
-      expect(cancelled).to eq([true])
-      expect(stopped).to eq([true])
-
-      described_class.start
-      described_class.add_session(path: 'after-restart')
-      described_class.shutdown
-      expect(revoked).to eq(%w[healthy after-restart])
-    end
-
-    it 'revokes tracked sessions while the token is still valid and reports a token that was not revoked' do
-      order = []
-      sys = double('Vault sys')
-      allow(described_class).to receive(:vault_client).and_return(double('core Vault client', sys: sys))
-      allow(sys).to receive(:revoke) { |lease_id:| order << lease_id }
-      session = instance_double(Legion::Crypt::Vault::Session, request_stop: nil)
-      allow(session).to receive(:stop) do
-        order << :session_token
-        false
-      end
-      logger = double('logger').as_null_object
-      allow(described_class).to receive(:log).and_return(logger)
-
-      described_class.start
-      described_class.instance_variable_set(:@vault_sessions, { nil => session })
-      described_class.add_session(path: 'tracked')
-      described_class.shutdown
-
-      expect(order).to eq(['tracked', :session_token])
-      expect(logger).to have_received(:error).with(/incomplete Vault cleanup: stop_vault_sessions/)
-    end
-
-    it 'retires cached cluster clients before starting another lifecycle' do
-      described_class.start
+      configuration[:vault][:default] = :primary
+      configuration[:vault][:leases] = { postgresql: { path: 'postgresql/creds/node' } }
       configuration[:vault][:clusters][:primary] = {
-        protocol: 'https', address: 'first.example.com', port: 8200, token: nil
+        protocol: 'http', address: 'http://vault-primary.example:8200', port: 8200, token: 'primary-token'
       }
-      previous = described_class.vault_client(:primary)
-      allow(previous).to receive(:shutdown).and_call_original
+      stubs.get('/v1/postgresql/creds/node') do
+        kv_response(data: { data: { username: 'pg', password: 'pg-pass' },
+                            lease_id: 'postgresql/creds/node/lease-1', lease_duration: 3600, renewable: true })
+      end
+      stubs.put('/v1/sys/leases/revoke') { kv_response(data: { errors: ['permission denied'] }, status: 403) }
+
+      Legion::Crypt::Vault.start
       described_class.shutdown
-      expect(previous).to have_received(:shutdown).once
+
+      # A terminal revocation is reported, and the session is destroyed and
+      # deregistered regardless...
+      expect(Legion::Crypt::Vault.live_session_count).to be(0)
+
+      # ...and a fresh lifecycle boots on the clean registry.
+      Legion::Crypt::Vault.start
+      expect(Legion::Crypt::Vault.active_session(cluster_name: :primary)).not_to be_nil
+    end
+
+    it 'reports a minted token that was not revoked while still destroying the session' do
+      configuration[:vault][:default] = :primary
+      configuration[:vault][:clusters][:primary] = {
+        protocol: 'http', address: 'http://vault-primary.example:8200', port: 8200, token: nil, auth_method: 'ldap',
+        ldap: { auth_path: 'auth/ldap/login' }
+      }
+      stubs.put('/v1/auth/ldap/login/fixture-user') do
+        kv_response(data: { auth: { client_token: 'minted-token', lease_duration: 3600, renewable: true,
+                                    metadata: { username: 'fixture-user@example.com' } } })
+      end
+      stubs.put('/v1/auth/token/revoke-self') { kv_response(data: { errors: ['permission denied'] }, status: 403) }
+
+      grant = described_class.ldap_login(cluster_name: :primary, username: 'fixture-user', password: 'fixture-pass')
+      session = Legion::Crypt::Vault.active_session(cluster_name: :primary)
+      log_double = double('logger', info: nil, warn: nil, error: nil, debug: nil)
+      allow(session).to receive(:log).and_return(log_double)
+
+      described_class.shutdown
+
+      expect(grant[:token]).to eq('minted-token')
+      expect(Legion::Crypt::Vault.live_session_count).to be(0)
+      expect(log_double).to have_received(:error).with(/incomplete cleanup/)
+    end
+
+    it 'retires the cluster session on shutdown and rebuilds it from new configuration' do
+      configuration[:vault][:default] = :primary
+      configuration[:vault][:clusters][:primary] = {
+        protocol: 'https', address: 'first.example.com', port: 8200, token: 'primary-token'
+      }
+
+      Legion::Crypt::Vault.start
+      previous = described_class.vault_client(:primary)
+      expect(previous).to be_a(Legion::Crypt::Vault::Session)
+
+      described_class.shutdown
+
+      # The session IS the client: shutdown destroys it, and a new lifecycle
+      # builds a fresh one from the (changed) configuration.
+      expect(described_class.vault_client(:primary)).to be_nil
       configuration[:vault][:clusters][:primary][:address] = 'second.example.com'
-      described_class.start
+      Legion::Crypt::Vault.start
       replacement = described_class.vault_client(:primary)
       expect(replacement).not_to equal(previous)
       expect(replacement.address).to eq('https://second.example.com:8200')
-    end
-
-    it 'also retires clients opened before the lifecycle starts' do
-      configuration[:vault][:clusters][:primary] = {
-        protocol: 'https', address: 'vault.example.com', port: 8200, token: nil
-      }
-      previous = described_class.vault_client(:primary)
-      allow(previous).to receive(:shutdown).and_call_original
-      described_class.shutdown
-      expect(previous).to have_received(:shutdown).once
-      described_class.start
-      expect(described_class.vault_client(:primary)).not_to equal(previous)
     end
   end
 end
@@ -321,57 +357,75 @@ RSpec.describe 'Legion::Crypt JWT convenience methods' do
 end
 
 RSpec.describe Legion::Crypt do
-  let(:vault_response) do
-    double('Vault::Secret',
-           data:           { username: 'bootstrap_user', password: 'bootstrap_pass' },
-           lease_id:       'rabbitmq/creds/legionio-bootstrap/abc123',
-           lease_duration: 300,
-           renewable?:     false)
+  let(:stubs) { Faraday::Adapter::Test::Stubs.new }
+  let(:requests) { [] }
+  let(:events) { [] }
+  let(:revoked_lease_ids) { [] }
+  let(:lookup_body) { { ttl: 3600, renewable: true, explicit_max_ttl: 0, policies: [], path: '' } }
+  let(:bootstrap_body) do
+    { data: { username: 'bootstrap_user', password: 'bootstrap_pass' },
+      lease_id: 'rabbitmq/creds/legionio-bootstrap/abc123', lease_duration: 300, renewable: false }
   end
-
-  let(:vault_response_string_keys) do
-    double('Vault::Secret',
-           data:           { 'username' => 'bootstrap_user_str', 'password' => 'bootstrap_pass_str' },
-           lease_id:       'rabbitmq/creds/legionio-bootstrap/str123',
-           lease_duration: 300,
-           renewable?:     false)
+  let(:identity_body) do
+    { data: { username: 'identity_user', password: 'identity_pass' },
+      lease_id: 'rabbitmq/creds/legionio-infra/def456', lease_duration: 604_800, renewable: true }
   end
-
-  let(:identity_response) do
-    double('Vault::Secret',
-           data:           { username: 'identity_user', password: 'identity_pass' },
-           lease_id:       'rabbitmq/creds/legionio-infra/def456',
-           lease_duration: 604_800,
-           renewable?:     true)
-  end
-
-  let(:identity_response_string_keys) do
-    double('Vault::Secret',
-           data:           { 'username' => 'identity_user_str', 'password' => 'identity_pass_str' },
-           lease_id:       'rabbitmq/creds/legionio-infra/str456',
-           lease_duration: 604_800,
-           renewable?:     true)
-  end
-
-  let(:logical_double) { double('Vault::Logical') }
-  let(:sys_double)     { instance_double(Legion::Crypt::Vault::Client::Sys) }
-  let(:vault_client) { double('Vault::Client', logical: logical_double, sys: sys_double) }
+  let(:bootstrap_lease_id) { 'rabbitmq/creds/legionio-bootstrap/abc123' }
   let(:manager) { Legion::Crypt::LeaseManager.instance }
 
+  def json_response(data: {}, status: 200, **)
+    [status, { 'Content-Type' => 'application/json' }, data.empty? ? '' : Legion::JSON.dump(data)]
+  end
+
   before do
-    manager.reset!
-    allow(Legion::Crypt).to receive(:vault_client).and_return(vault_client)
-    allow(logical_double).to receive(:read).and_return(vault_response)
-    allow(sys_double).to receive(:revoke).and_return(true)
+    allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+      connection = original.call(**options) do |builder|
+        configure.call(builder)
+        builder.adapter :test, stubs
+      end
+      allow(connection).to receive(:run_request).and_wrap_original do |original_method, method, path, *rest|
+        requests << { method: method.to_s.upcase, path: path }
+        original_method.call(method, path, *rest)
+      end
+      connection
+    end
+    stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
+    stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+    stubs.put('/v1/sys/leases/revoke') do |env|
+      revoked_lease_ids << Legion::JSON.load(env.body)[:lease_id]
+      events << :revoked
+      json_response
+    end
     @transport_settings = Legion::Settings.loader.settings[:transport]
-    Legion::Settings.loader.settings[:transport] = { connection: { vhost: '/' } }
-    described_class.instance_variable_set(:@bootstrap_lease_id, nil)
-    described_class.instance_variable_set(:@bootstrap_lease_expires, nil)
   end
 
   after do
-    manager.reset!
     Legion::Settings.loader.settings[:transport] = @transport_settings
+    Legion::Crypt::Vault::ReferenceBindings.reset!
+    Legion::Crypt::Vault.slots.each_value do |record|
+      record.values_at(:active, :candidate, :retiring).compact.each do |session|
+        session.destroy_everything!(deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2)
+      end
+    end
+    Legion::Crypt::Vault.slots.clear
+    Legion::Crypt::Vault.instance_variable_set(:@shutdown_started, false)
+  end
+
+  def boot_default_session(lease_defs: {})
+    Legion::Settings[:crypt][:vault][:token] = 'fixture-token'
+    Legion::Settings[:crypt][:vault][:leases] = lease_defs
+    Legion::Crypt::Vault.start
+    Legion::Crypt::Vault.active_session(cluster_name: nil)
+  end
+
+  def boot_with_bootstrap
+    boot_default_session
+    stubs.get('/v1/rabbitmq/creds/legionio-bootstrap') { json_response(data: bootstrap_body) }
+    described_class.fetch_bootstrap_rmq_creds
+  end
+
+  def stub_identity(role: 'legionio-infra', body: identity_body)
+    stubs.get("/v1/rabbitmq/creds/#{role}") { json_response(data: body) }
   end
 
   describe '.dynamic_rmq_creds?' do
@@ -398,9 +452,6 @@ RSpec.describe Legion::Crypt do
   describe '.fetch_bootstrap_rmq_creds' do
     before do
       Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = true
-      Legion::Settings[:crypt][:vault][:connected] = true
-      Legion::Settings.loader.settings[:transport] ||= {}
-      Legion::Settings.loader.settings[:transport][:connection] ||= {}
     end
 
     after do
@@ -408,53 +459,68 @@ RSpec.describe Legion::Crypt do
     end
 
     it 'writes username to the transport connection settings' do
-      described_class.fetch_bootstrap_rmq_creds
-      conn = Legion::Settings.loader.settings.dig(:transport, :connection)
-      expect(conn[:user]).to eq('bootstrap_user')
+      boot_with_bootstrap
+
+      expect(Legion::Settings[:transport][:connection][:user]).to eq('bootstrap_user')
     end
 
     it 'writes password to the transport connection settings' do
-      described_class.fetch_bootstrap_rmq_creds
-      conn = Legion::Settings.loader.settings.dig(:transport, :connection)
-      expect(conn[:password]).to eq('bootstrap_pass')
+      boot_with_bootstrap
+
+      expect(Legion::Settings[:transport][:connection][:password]).to eq('bootstrap_pass')
     end
 
     it 'propagates programming errors without installing bootstrap credentials' do
+      session = boot_default_session
       failure = NoMethodError.new('invalid credential acquisition call')
-      connection = Legion::Settings[:transport][:connection].dup
-      allow(logical_double).to receive(:read).and_raise(failure)
+      allow(session.logical).to receive(:read).and_raise(failure)
 
       expect { described_class.fetch_bootstrap_rmq_creds }.to(raise_error { |error| expect(error).to equal(failure) })
-      expect(Legion::Settings[:transport][:connection]).to eq(connection)
-      expect(described_class.instance_variable_get(:@bootstrap_lease_id)).to be_nil
+      expect(Legion::Settings[:transport][:connection][:user]).not_to eq('bootstrap_user')
+      expect(session.bootstrap_lease_data(:rabbitmq)).to be_nil
     end
 
     it 'preserves credentials after an operational failure and permits a later acquisition' do
-      connection = Legion::Settings[:transport][:connection].dup
-      allow(logical_double).to receive(:read).and_raise(IOError, 'Vault unavailable')
+      boot_default_session
+      calls = 0
+      stubs.get('/v1/rabbitmq/creds/legionio-bootstrap') do
+        calls += 1
+        calls == 1 ? json_response(status: 503) : json_response(data: bootstrap_body)
+      end
 
       described_class.fetch_bootstrap_rmq_creds
+      expect(Legion::Settings[:transport][:connection][:user]).not_to eq('bootstrap_user')
 
-      expect(Legion::Settings[:transport][:connection]).to eq(connection)
-      expect(described_class.instance_variable_get(:@bootstrap_lease_id)).to be_nil
-      allow(logical_double).to receive(:read).and_return(vault_response)
       described_class.fetch_bootstrap_rmq_creds
       expect(Legion::Settings[:transport][:connection]).to include(user: 'bootstrap_user', password: 'bootstrap_pass')
     end
 
-    context 'when Vault returns string-keyed data' do
-      before { allow(logical_double).to receive(:read).and_return(vault_response_string_keys) }
+    context 'when the lease data arrives string-keyed' do
+      before do
+        boot_default_session
+      end
+
+      def string_keyed_bootstrap
+        double('Secret', data: { 'username' => 'bootstrap_user_str', 'password' => 'bootstrap_pass_str' },
+                      lease_id: 'rabbitmq/creds/legionio-bootstrap/str123', lease_duration: 300)
+      end
 
       it 'writes username to transport connection settings from string key' do
+        session = Legion::Crypt::Vault.active_session(cluster_name: nil)
+        allow(session.logical).to receive(:read).and_return(string_keyed_bootstrap)
+
         described_class.fetch_bootstrap_rmq_creds
-        conn = Legion::Settings.loader.settings.dig(:transport, :connection)
-        expect(conn[:user]).to eq('bootstrap_user_str')
+
+        expect(Legion::Settings[:transport][:connection][:user]).to eq('bootstrap_user_str')
       end
 
       it 'writes password to transport connection settings from string key' do
+        session = Legion::Crypt::Vault.active_session(cluster_name: nil)
+        allow(session.logical).to receive(:read).and_return(string_keyed_bootstrap)
+
         described_class.fetch_bootstrap_rmq_creds
-        conn = Legion::Settings.loader.settings.dig(:transport, :connection)
-        expect(conn[:password]).to eq('bootstrap_pass_str')
+
+        expect(Legion::Settings[:transport][:connection][:password]).to eq('bootstrap_pass_str')
       end
     end
 
@@ -462,8 +528,8 @@ RSpec.describe Legion::Crypt do
       before { Legion::Settings[:crypt][:vault][:connected] = false }
 
       it 'returns nil without reading from Vault' do
-        expect(logical_double).not_to receive(:read)
         expect(described_class.fetch_bootstrap_rmq_creds).to be_nil
+        expect(requests.none? { |entry| entry[:path] == '/v1/rabbitmq/creds/legionio-bootstrap' }).to be(true)
       end
     end
 
@@ -471,28 +537,24 @@ RSpec.describe Legion::Crypt do
       before { Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = false }
 
       it 'returns nil without reading from Vault' do
-        expect(logical_double).not_to receive(:read)
         expect(described_class.fetch_bootstrap_rmq_creds).to be_nil
+        expect(requests.none? { |entry| entry[:path] == '/v1/rabbitmq/creds/legionio-bootstrap' }).to be(true)
       end
     end
   end
 
   describe '.swap_to_identity_creds' do
-    let(:transport_connection_double) do
+    let(:transport_connection) do
       double('Legion::Transport::Connection', force_reconnect: true, session_open?: true)
     end
-    let(:connection_settings) { Legion::Settings.loader.settings[:transport][:connection] }
-    let(:bootstrap_lease_id) { 'boot/lease/xyz789' }
+    let(:previous_body) do
+      { data: { username: 'previous_user', password: 'previous_pass' },
+        lease_id: 'rabbitmq/creds/previous/old789', lease_duration: 300, renewable: false }
+    end
 
     before do
       Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = true
-      allow(described_class).to receive(:vault_connected?).and_return(true)
-      allow(logical_double).to receive(:read).with(path: 'rabbitmq/creds/legionio-infra').and_return(identity_response)
-      allow(logical_double).to receive(:read).with(path: 'rabbitmq/creds/legionio-worker').and_return(identity_response)
-      allow(logical_double).to receive(:read).with(path: 'rabbitmq/creds/legionio-custom').and_return(identity_response)
-      stub_const('Legion::Transport::Connection', transport_connection_double)
-      connection_settings.merge!(user: 'bootstrap_user', password: 'bootstrap_pass')
-      described_class.instance_variable_set(:@bootstrap_lease_id, bootstrap_lease_id)
+      stub_const('Legion::Transport::Connection', transport_connection)
     end
 
     after do
@@ -500,148 +562,177 @@ RSpec.describe Legion::Crypt do
     end
 
     it 'does not acquire credentials when Vault is disconnected' do
-      allow(described_class).to receive(:vault_connected?).and_return(false)
-      expect(logical_double).not_to receive(:read)
+      Legion::Settings[:crypt][:vault][:connected] = false
+
       described_class.swap_to_identity_creds(mode: :agent)
+
+      expect(requests.none? { |entry| entry[:path].start_with?('/v1/rabbitmq/creds/') }).to be(true)
     end
 
     it 'does not acquire credentials when dynamic credentials are disabled' do
       Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = false
-      expect(logical_double).not_to receive(:read)
+
       described_class.swap_to_identity_creds(mode: :agent)
+
+      expect(requests.none? { |entry| entry[:path].start_with?('/v1/rabbitmq/creds/') }).to be(true)
     end
 
     it 'does not acquire credentials in lite mode' do
-      expect(logical_double).not_to receive(:read)
+      boot_with_bootstrap
+
       described_class.swap_to_identity_creds(mode: :lite)
+
+      expect(requests.none? { |entry| entry[:path] == '/v1/rabbitmq/creds/legionio-infra' }).to be(true)
     end
 
     { agent: 'legionio-infra', infra: 'legionio-infra', worker: 'legionio-worker', custom: 'legionio-custom' }.each do |mode, role|
       it "acquires the #{role} role for #{mode} mode" do
-        expect(logical_double).to receive(:read).with(path: "rabbitmq/creds/#{role}").and_return(identity_response)
+        boot_with_bootstrap
+        stub_identity(role: role)
+
         described_class.swap_to_identity_creds(mode: mode)
+
         expect(manager.fetch(:rabbitmq, :username)).to eq('identity_user')
       end
     end
 
     it 'publishes credentials and revokes bootstrap only after the new session is confirmed open' do
-      events = []
-      allow(transport_connection_double).to receive(:force_reconnect) do
-        expect(connection_settings).to include(user: 'identity_user', password: 'identity_pass', vhost: '/')
+      boot_with_bootstrap
+      stub_identity
+      allow(transport_connection).to receive(:force_reconnect) {
         events << :reconnect
         true
-      end
-      allow(transport_connection_double).to receive(:session_open?) do
+      }
+      allow(transport_connection).to receive(:session_open?) {
         events << :open
         true
-      end
-      allow(sys_double).to receive(:revoke).with(lease_id: bootstrap_lease_id) { events << :revoke_bootstrap }
+      }
 
       described_class.swap_to_identity_creds(mode: :agent)
 
-      expect(events).to eq(%i[reconnect open revoke_bootstrap])
-      expect(manager.fetch(:rabbitmq, :password)).to eq('identity_pass')
-      expect(manager.active_leases[:rabbitmq][:lease_id]).to eq(identity_response.lease_id)
+      expect(events).to eq(%i[reconnect open revoked])
+      expect(Legion::Settings[:transport][:connection]).to include(user: 'identity_user', password: 'identity_pass')
+      expect(manager.active_leases[:rabbitmq][:lease_id]).to eq('rabbitmq/creds/legionio-infra/def456')
     end
 
-    it 'creates missing credential destinations without removing existing connection options' do
-      connection_settings.delete(:user)
-      connection_settings.delete(:password)
+    it 'publishes into registered destinations without removing existing connection options' do
+      boot_with_bootstrap
+      stub_identity
 
       described_class.swap_to_identity_creds(mode: :agent)
 
-      expect(connection_settings).to include(user: 'identity_user', password: 'identity_pass', vhost: '/')
+      expect(Legion::Settings[:transport][:connection]).to include(user: 'identity_user', password: 'identity_pass', vhost: '/')
     end
 
-    it 'creates the transport connection settings when absent' do
+    it 'succeeds at the session level when no transport destinations are registered' do
+      boot_default_session
+      stub_identity
       Legion::Settings.loader.settings.delete(:transport)
 
       described_class.swap_to_identity_creds(mode: :agent)
 
-      expect(Legion::Settings.loader.settings.dig(:transport, :connection)).to include(user: 'identity_user', password: 'identity_pass')
+      expect(manager.fetch(:rabbitmq, :username)).to eq('identity_user')
+      expect(revoked_lease_ids).to be_empty
     end
 
-    it 'installs string-keyed credentials through the same transaction' do
-      allow(logical_double).to receive(:read).with(path: 'rabbitmq/creds/legionio-infra').and_return(identity_response_string_keys)
+    it 'installs string-keyed candidate credentials through the same transaction' do
+      boot_with_bootstrap
+      session = Legion::Crypt::Vault.active_session(cluster_name: nil)
+      allow(session.logical).to receive(:read).and_return(
+        double('Secret', data: { 'username' => 'identity_user_str', 'password' => 'identity_pass_str' },
+                      lease_id: 'rabbitmq/creds/legionio-infra/str456', lease_duration: 604_800,
+                      renewable?: true)
+      )
 
       described_class.swap_to_identity_creds(mode: :agent)
 
-      expect(connection_settings).to include(user: 'identity_user_str', password: 'identity_pass_str')
-      expect(manager.fetch('rabbitmq', 'username')).to eq('identity_user_str')
-      expect(sys_double).to have_received(:revoke).with(lease_id: bootstrap_lease_id)
+      expect(Legion::Settings[:transport][:connection]).to include(user: 'identity_user_str', password: 'identity_pass_str')
+      expect(revoked_lease_ids).to eq([bootstrap_lease_id])
     end
 
     it 'retains bootstrap and existing settings when acquisition returns no response' do
-      allow(logical_double).to receive(:read).with(path: 'rabbitmq/creds/legionio-infra').and_return(nil)
+      boot_with_bootstrap
+      stubs.get('/v1/rabbitmq/creds/legionio-infra') { json_response(status: 404) }
 
-      expect { described_class.swap_to_identity_creds(mode: :agent) }.to raise_error(RuntimeError)
+      expect { described_class.swap_to_identity_creds(mode: :agent) }
+        .to raise_error(RuntimeError, /handoff failed/)
 
-      expect(connection_settings).to include(user: 'bootstrap_user', password: 'bootstrap_pass')
-      expect(sys_double).not_to have_received(:revoke).with(lease_id: bootstrap_lease_id)
+      expect(Legion::Settings[:transport][:connection]).to include(user: 'bootstrap_user', password: 'bootstrap_pass')
+      expect(revoked_lease_ids).to be_empty
       described_class.revoke_bootstrap_lease
-      expect(sys_double).to have_received(:revoke).with(lease_id: bootstrap_lease_id)
+      expect(revoked_lease_ids).to eq([bootstrap_lease_id])
     end
 
     it 'installs credentials without requiring a reconnect when the transport consumer is absent' do
       hide_const('Legion::Transport::Connection')
+      boot_with_bootstrap
+      stub_identity
 
       described_class.swap_to_identity_creds(mode: :agent)
 
-      expect(connection_settings).to include(user: 'identity_user', password: 'identity_pass')
       expect(manager.fetch(:rabbitmq, :username)).to eq('identity_user')
-      expect(sys_double).to have_received(:revoke).with(lease_id: bootstrap_lease_id)
+      expect(revoked_lease_ids).to eq([bootstrap_lease_id])
     end
 
-    context 'with an existing manager lease' do
+    context 'with an existing managed lease' do
       before do
-        manager.start(definitions: { 'rabbitmq' => { path: 'rabbitmq/creds/previous' } }, client: vault_client)
+        # Raw loader-root destinations the switch publications can write to
+        # (the consumer is currently on the previous credential pair).
+        Legion::Settings.loader.settings[:transport] = {
+          connection: { vhost: '/', user: 'previous_user', password: 'previous_pass' }
+        }
+        stubs.get('/v1/rabbitmq/creds/previous') { json_response(data: previous_body) }
+        boot_default_session(lease_defs: { rabbitmq: { path: 'rabbitmq/creds/previous' } })
       end
 
-      shared_examples 'a rejected identity handoff' do
-        it 'raises while preserving bootstrap, prior settings, and the prior managed lease' do
-          expect { described_class.swap_to_identity_creds(mode: :agent) }.to raise_error(RuntimeError)
+      context 'when the session remains closed through the reconnect wait' do
+        before do
+          stubs.get('/v1/rabbitmq/creds/legionio-infra') { json_response(data: identity_body) }
+          allow(transport_connection).to receive(:session_open?).and_return(false)
+        end
 
-          expect(connection_settings).to include(user: 'bootstrap_user', password: 'bootstrap_pass', vhost: '/')
-          expect(manager.fetch(:rabbitmq, :username)).to eq('bootstrap_user')
-          expect(manager.fetch(:rabbitmq, :password)).to eq('bootstrap_pass')
-          expect(manager.active_leases[:rabbitmq][:lease_id]).to eq(vault_response.lease_id)
-          expect(sys_double).not_to have_received(:revoke).with(lease_id: vault_response.lease_id)
-          expect(sys_double).not_to have_received(:revoke).with(lease_id: bootstrap_lease_id)
-          described_class.revoke_bootstrap_lease
-          expect(sys_double).to have_received(:revoke).with(lease_id: bootstrap_lease_id)
+        it 'rolls settings back to the previous credential, revokes the superseded lease, and keeps the candidate for re-verification' do
+          expect { described_class.swap_to_identity_creds(mode: :agent) }
+            .to raise_error(RuntimeError, /handoff failed/)
+
+          expect(Legion::Settings[:transport][:connection]).to include(user: 'previous_user', password: 'previous_pass')
+          expect(revoked_lease_ids).to eq(['rabbitmq/creds/previous/old789'])
+          expect(manager.active_leases[:rabbitmq][:lease_id]).to eq('rabbitmq/creds/legionio-infra/def456')
         end
       end
 
-      context 'when reconnect returns false despite an open session' do
-        before { allow(transport_connection_double).to receive(:force_reconnect).and_return(false) }
+      context 'when the reconnect raises' do
+        before do
+          stubs.get('/v1/rabbitmq/creds/legionio-infra') { json_response(data: identity_body) }
+          allow(transport_connection).to receive(:force_reconnect).and_raise(IOError, 'connection failed')
+        end
 
-        include_examples 'a rejected identity handoff'
-      end
+        it 'rolls settings back to the previous credential and keeps the candidate for re-verification' do
+          expect { described_class.swap_to_identity_creds(mode: :agent) }
+            .to raise_error(RuntimeError, /handoff failed/)
 
-      context 'when reconnect returns true but the session remains closed' do
-        before { allow(transport_connection_double).to receive(:session_open?).and_return(false) }
-
-        include_examples 'a rejected identity handoff'
-      end
-
-      context 'when reconnect raises' do
-        before { allow(transport_connection_double).to receive(:force_reconnect).and_raise(IOError, 'connection failed') }
-
-        include_examples 'a rejected identity handoff'
+          expect(Legion::Settings[:transport][:connection]).to include(user: 'previous_user', password: 'previous_pass')
+          expect(revoked_lease_ids).to eq(['rabbitmq/creds/previous/old789'])
+          expect(manager.active_leases[:rabbitmq][:lease_id]).to eq('rabbitmq/creds/legionio-infra/def456')
+        end
       end
 
       [nil, { username: 'incomplete' }, { password: 'incomplete' }].each do |data|
         context "when the acquired candidate has incomplete credentials #{data.inspect}" do
-          before { allow(identity_response).to receive(:data).and_return(data) }
+          before do
+            stubs.get('/v1/rabbitmq/creds/legionio-bootstrap') { json_response(data: bootstrap_body) }
+            described_class.fetch_bootstrap_rmq_creds
+            stubs.get('/v1/rabbitmq/creds/legionio-infra') { json_response(data: data.nil? ? {} : data) }
+          end
 
-          include_examples 'a rejected identity handoff'
+          it 'raises without publishing, reconnecting, or revoking anything' do
+            expect { described_class.swap_to_identity_creds(mode: :agent) }
+              .to raise_error(RuntimeError, /handoff failed/)
 
-          it 'never reconnects and retains ownership of the invalid candidate until cleanup' do
-            expect { described_class.swap_to_identity_creds(mode: :agent) }.to raise_error(RuntimeError)
-
-            expect(transport_connection_double).not_to have_received(:force_reconnect)
-            manager.shutdown
-            expect(sys_double).to have_received(:revoke).with(lease_id: identity_response.lease_id).at_least(:once)
+            expect(Legion::Settings[:transport][:connection]).to include(user: 'bootstrap_user', password: 'bootstrap_pass')
+            expect(manager.fetch(:rabbitmq, :username)).to eq('previous_user')
+            expect(transport_connection).not_to have_received(:force_reconnect)
+            expect(revoked_lease_ids).to be_empty
           end
         end
       end
@@ -649,43 +740,58 @@ RSpec.describe Legion::Crypt do
   end
 
   describe '.revoke_bootstrap_lease' do
-    it 'is a no-op when no bootstrap lease is stored' do
-      described_class.instance_variable_set(:@bootstrap_lease_id, nil)
-      expect(sys_double).not_to receive(:revoke)
-      described_class.revoke_bootstrap_lease
+    before { Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = true }
+
+    after { Legion::Settings[:crypt][:vault][:dynamic_rmq_creds] = false }
+
+    def bootstrap_session
+      boot_default_session
+      stubs.get('/v1/rabbitmq/creds/legionio-bootstrap') { json_response(data: bootstrap_body) }
+      described_class.fetch_bootstrap_rmq_creds
+      Legion::Crypt::Vault.active_session(cluster_name: nil)
     end
 
-    it 'revokes the stored bootstrap lease' do
-      described_class.instance_variable_set(:@bootstrap_lease_id, 'boot/lease/abc123')
-      expect(sys_double).to receive(:revoke).with(lease_id: 'boot/lease/abc123')
+    it 'is a no-op when no session is active' do
       described_class.revoke_bootstrap_lease
+
+      expect(revoked_lease_ids).to be_empty
     end
 
-    it 'is idempotent — second call is a no-op' do
-      described_class.instance_variable_set(:@bootstrap_lease_id, 'boot/lease/abc123')
+    it 'is a no-op when the session tracks no bootstrap lease' do
+      boot_default_session
+
       described_class.revoke_bootstrap_lease
-      expect(sys_double).not_to receive(:revoke)
+
+      expect(revoked_lease_ids).to be_empty
+    end
+
+    it 'revokes the tracked bootstrap lease exactly once' do
+      bootstrap_session
+
       described_class.revoke_bootstrap_lease
+      expect(revoked_lease_ids).to eq([bootstrap_lease_id])
+
+      described_class.revoke_bootstrap_lease
+      expect(revoked_lease_ids).to eq([bootstrap_lease_id])
     end
 
     it 'propagates programming errors without discarding the lease needed for cleanup' do
-      described_class.instance_variable_set(:@bootstrap_lease_id, 'boot/lease/abc123')
+      session = bootstrap_session
       failure = ArgumentError.new('invalid revocation call')
-      allow(sys_double).to receive(:revoke).and_raise(failure)
+      allow(session).to receive(:revoke_bootstrap_lease).and_raise(failure)
 
       expect { described_class.revoke_bootstrap_lease }.to(raise_error { |error| expect(error).to equal(failure) })
-      expect(described_class.instance_variable_get(:@bootstrap_lease_id)).to eq('boot/lease/abc123')
+      expect(session.bootstrap_lease_data(:rabbitmq)).not_to be_nil
     end
 
     it 'clears bootstrap tracking after a handled timeout so the lease can expire naturally' do
-      described_class.instance_variable_set(:@bootstrap_lease_id, 'boot/lease/abc123')
-      described_class.instance_variable_set(:@bootstrap_lease_expires, Time.now + 300)
-      allow(sys_double).to receive(:revoke).and_raise(Timeout::Error)
+      session = bootstrap_session
+      allow(session.sys).to receive(:revoke).and_raise(Timeout::Error)
 
       described_class.revoke_bootstrap_lease
 
-      expect(described_class.instance_variable_get(:@bootstrap_lease_id)).to be_nil
-      expect(described_class.instance_variable_get(:@bootstrap_lease_expires)).to be_nil
+      expect(session.bootstrap_lease_data(:rabbitmq)).to be_nil
+      expect(revoked_lease_ids).to be_empty
     end
   end
 end

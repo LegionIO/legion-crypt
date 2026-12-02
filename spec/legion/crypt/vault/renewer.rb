@@ -18,23 +18,22 @@ RSpec.describe 'Legion::Crypt::Vault::Renewer' do
   context 'during periodic renewal' do
     let(:scenario) { 'renew' }
 
-    it 'renews both tracked sessions through the real actor and Vault client' do
-      expect(result[:requests]).to eq([
-                                        { method: 'PUT', path: '/v1/sys/leases/renew', lease_id: 'lease/first' },
-                                        { method: 'PUT', path: '/v1/sys/leases/renew', lease_id: 'lease/second' }
-                                      ])
-      expect(result[:sessions]).to eq(%w[lease/first lease/second])
+    it 'ticks through the real actor without reaching the wire; session loops own renewal' do
+      expect(result[:ticked]).to be(true)
+      expect(result[:requests]).to eq([])
+      expect(result[:sessions]).to eq(1)
     end
   end
 
   context 'when cancelled before its first tick' do
     let(:scenario) { 'cancel' }
 
-    it 'stops its scheduler without discarding sessions owned by Crypt' do
+    it 'stops its scheduler without disturbing the Vault session registry' do
+      expect(result[:ticked]).to be(false)
       expect(result[:terminated]).to be(true)
       expect(result[:running]).to be(false)
       expect(result[:requests]).to eq([])
-      expect(result[:sessions]).to eq(%w[lease/first lease/second])
+      expect(result[:sessions]).to eq(1)
     end
   end
 end

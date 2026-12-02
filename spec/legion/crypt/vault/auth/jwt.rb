@@ -4,9 +4,8 @@ require 'spec_helper'
 require 'legion/crypt/vault/auth/jwt'
 
 RSpec.describe Legion::Crypt::Vault::Auth::JWT do
-  let(:client) { double('Vault client', logical: logical, auth_token: auth_token) }
+  let(:host) { double('session host', logical: logical) }
   let(:logical) { double('Vault logical') }
-  let(:auth_token) { double('AuthToken') }
   let(:auth_response) do
     Legion::Crypt::Vault::Client::Auth.new(data: { client_token: 'hvs.jwt-token', lease_duration: 3600, renewable: true,
                                                    policies: %w[worker], metadata: { username: 'legion-worker' } })
@@ -28,7 +27,7 @@ RSpec.describe Legion::Crypt::Vault::Auth::JWT do
       .with(path: 'auth/jwt/login', data: { role: 'legion-worker', jwt: 'signed.jwt.here' })
       .and_return(secret)
 
-    auth.authenticate(client: client, jwt: 'signed.jwt.here')
+    auth.authenticate(host: host, jwt: 'signed.jwt.here')
 
     expect(auth.grant).to equal(auth_response)
   end
@@ -36,12 +35,12 @@ RSpec.describe Legion::Crypt::Vault::Auth::JWT do
   it 'raises AuthError when the login returns no auth data' do
     allow(logical).to receive(:write).and_return(double('Secret', auth: nil))
 
-    expect { auth.authenticate(client: client, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
+    expect { auth.authenticate(host: host, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
   end
 
   it 'wraps a Vault HTTP error in AuthError' do
     allow(logical).to receive(:write).and_raise(Legion::Crypt::Vault::HTTPServerError.new(code: 503))
 
-    expect { auth.authenticate(client: client, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
+    expect { auth.authenticate(host: host, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
   end
 end

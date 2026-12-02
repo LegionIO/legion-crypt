@@ -3,23 +3,45 @@
 require 'spec_helper'
 require 'legion/crypt/vault/entity'
 
+# A bare host that mixes in the Client module, standing in for the Vault::Session
+# that Legion::Crypt.vault_client returns. It supplies the host token the module
+# sends when a caller passes no explicit token.
+class VaultEntityHost
+  include Legion::Crypt::Vault::Client
+
+  attr_accessor :token, :destroyed
+
+  def destroyed?
+    @destroyed
+  end
+
+  def initialize(token: nil, **configure)
+    @token = token
+    @destroyed = false
+    vault_client_configure(**configure)
+  end
+end
+
 RSpec.describe Legion::Crypt::Vault::Entity do
   let(:stubs) { Faraday::Adapter::Test::Stubs.new }
-  let(:connection) { Faraday.new { |builder| builder.adapter :test, stubs } }
-  let(:client) { Legion::Crypt::Vault::Client.new(address: 'http://vault.example:8200', token: 'owner-token', namespace: 'owner') }
+  let(:client) { VaultEntityHost.new(token: 'owner-token', address: 'http://vault.example:8200', namespace: 'owner') }
   let(:principal_id) { 'user@example.com' }
   let(:canonical_name) { 'user-example-com' }
   let(:entity_id) { 'ent-abc-123' }
   let(:entity_body) { Legion::JSON.dump(data: { id: entity_id, name: "legion-#{canonical_name}" }) }
 
   before do
-    connection
-    allow(Faraday).to receive(:new).and_return(connection)
+    allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+      original.call(**options) do |builder|
+        configure.call(builder)
+        builder.adapter :test, stubs
+      end
+    end
     allow(Legion::Crypt).to receive(:vault_client).and_return(client)
   end
 
   after do
-    client.shutdown
+    client.vault_client_shutdown
   end
 
   describe '.ensure_entity' do

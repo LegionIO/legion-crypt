@@ -1,5 +1,17 @@
 # Legion::Crypt
 
+## [1.6.1] - 2026-12-02
+
+### Fixed
+- Accept a successful RabbitMQ lease consumer reconnect when transport returns its callback list and the session is open. The previous `== true` check rejected valid lease handoffs and prevented Vault token re-authentication from completing.
+- Keep the new Vault token alive when only some dynamic leases have moved to it, retry only leases still using the old token, and revoke the old token after all consumers reconnect. This prevents a successful PostgreSQL lease from being revoked by a failed RabbitMQ handoff.
+- Mark PostgreSQL lease reconnects so legion-data does not recursively request another lease reissue from its Sequel authentication-failure hook.
+- Session teardown revokes its owned leases and minted token: the `destroyed?` lifecycle gate no longer refuses the teardown's own revocation requests, so shutdown no longer always reports incomplete cleanup.
+- KV and logical reads/writes work again under the legacy single-cluster configuration (`clusters: {}`): routing falls back to the active default session before consulting the published connected clusters.
+- Static-token clusters boot again in-process after shutdown: the `auth_method: 'token'` marker the published grant state records is treated as a static-token cluster at boot, so a re-boot re-adopts the live token instead of silently skipping.
+- The tracked bootstrap RMQ lease is actually revoked by `revoke_bootstrap_lease`: its ownership is retired before revocation, which previously left the lease running until Vault expired it.
+- Lease credential publication validates the full credential pair before writing any destination, per the atomic-pair contract; a missing key no longer leaves a partially published pair.
+
 ## [1.6.0] - 2026-11-13
 
 ### Added
