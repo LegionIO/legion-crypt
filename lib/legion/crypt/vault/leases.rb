@@ -577,6 +577,9 @@ module Legion
         # :terminal (403 — token dead or lease gone; recorded, reported once, never
         # retried), or :retry (transient; backoff scheduled).
         def revoke_owned_lease(key:, deadline: nil, **)
+          # Defined up front: the rescue clauses reference entry, and an exception
+          # inside the synchronize block would otherwise leave it unassigned.
+          entry = nil
           entry = @state_mutex.synchronize do
             item = @owned_leases[key]
             return unless item && item[:retired] && !item[:revoking] && !item[:terminal]
@@ -590,15 +593,16 @@ module Legion
           @state_mutex.synchronize { @owned_leases.delete(key) if @owned_leases[key].equal?(entry) }
           :revoked
         rescue Legion::Crypt::Vault::HTTPClientError => e
-          handle_exception(e, level: :warn, operation: 'crypt.vault_leases.revoke_owned_lease', lease_id: entry[:lease_id],
-                             outcome: 'terminal')
+          handle_exception(e, level: :warn, operation: 'crypt.vault_leases.revoke_owned_lease',
+                           lease_id: entry&.[](:lease_id), outcome: 'terminal')
           @state_mutex.synchronize do
             item = @owned_leases[key]
             item[:terminal] = true if item.equal?(entry)
           end
           :terminal
         rescue StandardError => e
-          handle_exception(e, level: :warn, operation: 'crypt.vault_leases.revoke_owned_lease', lease_id: entry[:lease_id])
+          handle_exception(e, level: :warn, operation: 'crypt.vault_leases.revoke_owned_lease',
+                           lease_id: entry&.[](:lease_id))
           @state_mutex.synchronize do
             item = @owned_leases[key]
             if item.equal?(entry)
