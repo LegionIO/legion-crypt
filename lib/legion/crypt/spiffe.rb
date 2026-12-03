@@ -12,9 +12,6 @@ module Legion
   module Crypt
     module Spiffe
       SPIFFE_SCHEME = 'spiffe'
-      DEFAULT_SOCKET_PATH = '/tmp/spire-agent/public/api.sock'
-      DEFAULT_TRUST_DOMAIN = 'legion.internal'
-      SVID_RENEWAL_RATIO = 0.5
 
       class Error < StandardError; end
       class InvalidSpiffeIdError < Error; end
@@ -65,7 +62,7 @@ module Legion
 
         # Parse a SPIFFE ID string into a SpiffeId struct.
         # Raises InvalidSpiffeIdError on malformed input.
-        def parse_id(spiffe_id_string)
+        def parse_id(spiffe_id_string, **)
           raise InvalidSpiffeIdError, 'SPIFFE ID must be a non-empty string' if spiffe_id_string.nil? || spiffe_id_string.empty?
 
           uri = URI.parse(spiffe_id_string)
@@ -80,7 +77,7 @@ module Legion
           raise InvalidSpiffeIdError, "Invalid SPIFFE ID '#{spiffe_id_string}': #{e.message}"
         end
 
-        def valid_id?(spiffe_id_string)
+        def valid_id?(spiffe_id_string, **)
           parse_id(spiffe_id_string)
           true
         rescue InvalidSpiffeIdError => e
@@ -92,18 +89,16 @@ module Legion
           Legion::Settings.dig(:security, :spiffe, :enabled) == true
         end
 
+        # The Core-owned security.spiffe section wins when present; the
+        # registered crypt.spiffe defaults are the single fallback source.
         def socket_path
-          path = Legion::Settings.dig(:security, :spiffe, :socket_path)
-          path.nil? ? DEFAULT_SOCKET_PATH : path
+          Legion::Settings.dig(:security, :spiffe, :socket_path) ||
+            Legion::Settings[:crypt][:spiffe][:socket_path]
         end
 
         def trust_domain
-          domain = Legion::Settings.dig(:security, :spiffe, :trust_domain)
-          domain.nil? ? DEFAULT_TRUST_DOMAIN : domain
-        end
-
-        def workload_id
-          Legion::Settings.dig(:security, :spiffe, :workload_id)
+          Legion::Settings.dig(:security, :spiffe, :trust_domain) ||
+            Legion::Settings[:crypt][:spiffe][:trust_domain]
         end
 
         def allow_x509_fallback?

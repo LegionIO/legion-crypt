@@ -1,412 +1,395 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
-require 'concurrent'
 
 require 'legion/crypt/vault'
 
 RSpec.describe Legion::Crypt::Vault do
-  let(:vault_sys) { instance_double(Legion::Crypt::Vault::Client::Sys) }
-  let(:default_client) do
-    instance_double(Legion::Crypt::Vault::Client, sys: vault_sys, address: 'https://vault.example.com', namespace: nil, ssl_verify: true)
-  end
+  let(:stubs) { Faraday::Adapter::Test::Stubs.new }
+  let(:requests) { [] }
+  let(:lookup_body) { { ttl: 3600, renewable: true, explicit_max_ttl: 0, policies: [], path: '' } }
 
   before do
-    @vault = Class.new
-    @vault.extend Legion::Crypt::Vault::Cluster
-    @vault.extend Legion::Crypt::Vault
-    @vault.sessions = []
-    allow(@vault).to receive(:vault_client).and_return(default_client)
-  end
-
-  describe '#connect_vault rescue logging' do
-    before do
-      Legion::Settings[:crypt][:vault][:token] = 'test-token'
-      allow(vault_sys).to receive(:health_status).and_raise(StandardError, 'connection refused')
-    end
-
-    it 'returns false and does not raise when Vault.sys.health_status raises' do
-      expect(@vault.connect_vault).to eq false
-    end
-
-    it 'logs the exception via handle_exception' do
-      expect(@vault).to receive(:handle_exception).with(instance_of(StandardError), hash_including(level: :error))
-      @vault.connect_vault
+    allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+      connection = original.call(**options) do |builder|
+        configure.call(builder)
+        builder.adapter :test, stubs
+      end
+      allow(connection).to receive(:run_request).and_wrap_original do |original_method, method, path, *rest|
+        requests << { method: method.to_s.upcase, path: path }
+        original_method.call(method, path, *rest)
+      end
+      connection
     end
   end
 
-  describe 'session lifecycle' do
-    before do
-      @original_operation_timeout = Legion::Settings[:crypt][:vault][:operation_timeout]
-      Legion::Settings[:crypt][:vault][:operation_timeout] = 0.02
-      allow(Legion::Crypt).to receive(:stopping).and_return(false)
-    end
-
-    after do
-      Legion::Settings[:crypt][:vault][:operation_timeout] = @original_operation_timeout
-    end
-
-    it 'revokes later sessions after a failure and reports only completed revocations' do
-      @vault.add_session(path: 'failed')
-      @vault.add_session(path: 'healthy')
-      revoked = []
-      allow(vault_sys).to receive(:revoke) do |lease_id:|
-        raise IOError, 'unavailable' if lease_id == 'failed'
-
-        revoked << lease_id
-        nil
+  after do
+    # Destroy any session this example left in the process-global registry, then
+    # reset the one-shot shutdown latch for the next example.
+    Legion::Crypt::Vault.slots.each_value do |record|
+      record.values_at(:active, :candidate, :retiring).compact.each do |session|
+        session.destroy_everything!(deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2)
       end
-      expect(@vault).to receive(:handle_exception).with(instance_of(IOError), hash_including(level: :error))
+    end
+    Legion::Crypt::Vault.slots.clear
+    Legion::Crypt::Vault.instance_variable_set(:@shutdown_started, false)
+  end
 
-      expect(@vault.close_sessions).to be(false)
-      expect(revoked).to eq(['healthy'])
-      expect(@vault.sessions).to eq([])
-      expect(@vault.close_sessions).to be(true)
-      expect(revoked).to eq(['healthy'])
+  def json_response(data: {}, status: 200, **)
+    [status, { 'Content-Type' => 'application/json' }, data.empty? ? '' : Legion::JSON.dump(data)]
+  end
+
+  def stub_boot_wire
+    stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
+    stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+  end
+
+  def configure_cluster(name, address:, token:)
+    Legion::Settings[:crypt][:vault][:clusters][name] = { protocol: 'http', address: address, port: 8200, token: token }
+  end
+
+  describe '#connect_vault' do
+    it 'reflects the published connected flag without dialing Vault' do
+      expect(described_class.connect_vault).to be(false)
+
+      Legion::Settings[:crypt][:vault][:connected] = true
+
+      expect(described_class.connect_vault).to be(true)
+    end
+  end
+
+  describe '#start' do
+    it 'boots a static-token cluster and installs its session' do
+      stub_boot_wire
+      configure_cluster(:primary, address: 'http://vault-primary.example:8200', token: 'fixture-token')
+      Legion::Settings[:crypt][:vault][:default] = :primary
+
+      expect(described_class.start).to be(true)
+
+      session = described_class.active_session(cluster_name: :primary)
+      expect(session.token).to eq('fixture-token')
+      expect(session.minted?).to be(false)
+      cluster = Legion::Settings[:crypt][:vault][:clusters][:primary]
+      expect(cluster[:connected]).to be(true)
+      expect(cluster[:token]).to eq('fixture-token')
     end
 
-    it 'bounds a stalled revocation before continuing with a healthy session' do
-      @vault.sessions = %w[stalled healthy]
-      revoked = []
-      allow(vault_sys).to receive(:revoke) do |lease_id:|
-        sleep 5 if lease_id == 'stalled'
-        revoked << lease_id
-      end
-      expect(@vault).to receive(:handle_exception).with(instance_of(Timeout::Error), hash_including(level: :error))
-      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    it 'skips an unhealthy cluster without failing the boot' do
+      stubs.get('/v1/sys/health') { json_response(data: { initialized: false, sealed: true }) }
+      configure_cluster(:primary, address: 'http://vault-primary.example:8200', token: 'fixture-token')
 
-      expect(@vault.close_sessions).to be(false)
-      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
-      expect(revoked).to eq(['healthy'])
+      expect(described_class.start).to be(true)
+      expect(described_class.active_session(cluster_name: :primary)).to be_nil
+      expect(Legion::Settings[:crypt][:vault][:clusters][:primary][:connected]).to be(false)
+    end
+
+    it 'returns false while Crypt is stopping' do
+      stub_boot_wire
+      configure_cluster(:primary, address: 'http://vault-primary.example:8200', token: 'fixture-token')
+      allow(Legion::Crypt).to receive(:stopping).and_return(true)
+
+      expect(described_class.start).to be(false)
+      expect(described_class.live_session_count).to be(0)
+    end
+
+    it 'returns false when Vault is disabled' do
+      Legion::Settings[:crypt][:vault][:enabled] = false
+
+      expect(described_class.start).to be(false)
+    end
+  end
+
+  describe '#shutdown' do
+    let(:lease_body) do
+      { data: { username: 'pg-user', password: 'pg-secret' },
+        lease_id: 'postgresql/creds/node/lease-1', lease_duration: 3600, renewable: true }
+    end
+
+    def boot_two_clusters
+      stub_boot_wire
+      stubs.get('/v1/postgresql/creds/node') { json_response(data: lease_body) }
+      Legion::Settings[:crypt][:vault][:default] = :primary
+      Legion::Settings[:crypt][:vault][:leases] = { postgresql: { path: 'postgresql/creds/node' } }
+      configure_cluster(:primary, address: 'http://vault-primary.example:8200', token: 'primary-token')
+      configure_cluster(:secondary, address: 'http://vault-secondary.example:8200', token: 'secondary-token')
+      described_class.start
+    end
+
+    it 'revokes owned leases across sessions and does not retry a terminal 403' do
+      boot_two_clusters
+      primary = described_class.active_session(cluster_name: :primary)
+      log_double = double('logger', info: nil, warn: nil, error: nil, debug: nil)
+      allow(primary).to receive(:log).and_return(log_double)
+      stubs.put('/v1/sys/leases/revoke') { json_response(data: { errors: ['permission denied'] }, status: 403) }
+
+      expect(described_class.shutdown).to be(true)
+
+      # Terminal revocation: exactly one attempt, no retry.
+      expect(requests.count { |entry| entry[:path] == '/v1/sys/leases/revoke' }).to eq(1)
+      expect(described_class.live_session_count).to be(0)
+      expect(log_double).to have_received(:error).with(/incomplete cleanup/)
     end
 
     it 'stops all cleanup at the shared deadline rather than granting each session a fresh budget' do
+      boot_two_clusters
       Legion::Settings[:crypt][:vault][:operation_timeout] = 1
-      @vault.sessions = %w[stalled later]
-      attempted = []
-      allow(vault_sys).to receive(:revoke) do |lease_id:|
-        attempted << lease_id
+      stubs.put('/v1/sys/leases/revoke') do
         sleep 5
+        json_response
       end
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-      expect(@vault.close_sessions(deadline: started + 0.04)).to be(false)
+      # The first session's bounded revocation consumes the whole deadline, so the
+      # loop must stop before reaching the second session.
+      expect(described_class.shutdown(deadline: started + 0.45)).to be(false)
+
       expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
-      expect(attempted).to eq(['stalled'])
-      expect(@vault.sessions).to eq([])
-      expect(@vault.close_sessions).to be(true)
+      expect(requests.count { |entry| entry[:path] == '/v1/sys/leases/revoke' }).to eq(1)
+      expect(described_class.active_session(cluster_name: :secondary)).not_to be_nil
     end
 
-    it 'applies a whole-close deadline even when the caller supplies none' do
-      stub_const('Legion::Crypt::Vault::Operation::SHUTDOWN_TIMEOUT', 0.04)
+    it 'applies the whole-close deadline even when the caller supplies none' do
+      Legion::Settings[:crypt][:vault][:shutdown_timeout] = 0.45
+      boot_two_clusters
       Legion::Settings[:crypt][:vault][:operation_timeout] = 1
-      @vault.sessions = %w[stalled later]
-      attempted = []
-      allow(vault_sys).to receive(:revoke) do |lease_id:|
-        attempted << lease_id
+      stubs.put('/v1/sys/leases/revoke') do
         sleep 5
+        json_response
       end
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
-      expect(@vault.close_sessions).to be(false)
+      expect(described_class.shutdown).to be(false)
+
       expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
-      expect(attempted).to eq(['stalled'])
+      expect(described_class.active_session(cluster_name: :secondary)).not_to be_nil
     end
 
-    it 'detaches sessions before revocation and refuses late tracking without holding a network lock' do
-      @vault.add_session(path: 'active')
-      observed_sessions = nil
-      allow(vault_sys).to receive(:revoke) do
-        observed_sessions = @vault.sessions.dup
-        @vault.add_session(path: 'late')
-        @vault.close_sessions
-      end
+    it 'is idempotent: a second pass reports clean without re-destroying' do
+      boot_two_clusters
+      stubs.put('/v1/sys/leases/revoke') { json_response }
 
-      expect(@vault.close_sessions).to be(true)
-      expect(observed_sessions).to eq([])
-      expect(@vault.sessions).to eq([])
-    end
+      expect(described_class.shutdown).to be(true)
+      requests_after_first = requests.size
 
-    it 'refuses session tracking and renewal while Crypt is stopping' do
-      @vault.sessions = ['active']
-      allow(Legion::Crypt).to receive(:stopping).and_return(true)
-      expect(vault_sys).not_to receive(:renew)
-
-      @vault.add_session(path: 'late')
-
-      expect(@vault.sessions).to eq(['active'])
-      expect(@vault.renew_sessions).to eq([])
-    end
-
-    it 'keeps session maintenance stopped after the global shutdown flag clears' do
-      @vault.sessions = ['active']
-      allow(vault_sys).to receive(:revoke)
-      @vault.close_sessions
-      @vault.add_session(path: 'late')
-      expect(vault_sys).not_to receive(:renew)
-
-      expect(@vault.sessions).to eq([])
-      expect(@vault.renew_sessions).to eq([])
-    end
-
-    it 'cancels a scheduled renewer even when Vault is disconnected' do
-      timer = Concurrent::ScheduledTask.execute(3600) { @vault.renew_sessions }
-      @vault.instance_variable_set(:@renewer, timer)
-      Legion::Settings[:crypt][:vault][:connected] = false
-
-      @vault.shutdown_renewer
-      @vault.shutdown_renewer
-
-      expect { timer.value!(0) }.to raise_error(Concurrent::CancelledOperationError)
-    ensure
-      timer&.cancel
-    end
-
-    it 'isolates stalled and failed lease renewals from later healthy work' do
-      @vault.sessions = %w[stalled failed healthy]
-      renewed = []
-      allow(vault_sys).to receive(:renew) do |lease_id:|
-        sleep 5 if lease_id == 'stalled'
-        raise IOError, 'unavailable' if lease_id == 'failed'
-
-        renewed << lease_id
-      end
-      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-
-      expect(@vault.renew_sessions).to eq(['healthy'])
-      expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 1
-      expect(renewed).to eq(['healthy'])
-    end
-
-    it 'does not renew the remaining snapshot after shutdown starts during a renewal' do
-      @vault.sessions = %w[first later]
-      renewed = []
-      allow(vault_sys).to receive(:renew) do |lease_id:|
-        renewed << lease_id
-        @vault.shutdown_renewer
-      end
-
-      @vault.renew_sessions
-
-      expect(renewed).to eq(['first'])
-      expect(@vault.renew_sessions).to eq([])
-    end
-
-    it 'does not resume an old renewal snapshot when session tracking restarts' do
-      @vault.sessions = %w[first obsolete]
-      renewed = []
-      allow(vault_sys).to receive(:renew) do |lease_id:|
-        renewed << lease_id
-        if lease_id == 'first'
-          @vault.shutdown_renewer
-          @vault.start_session_tracking
-          @vault.add_session(path: 'new')
-        end
-      end
-
-      @vault.renew_sessions
-      @vault.renew_sessions
-
-      expect(renewed).to eq(%w[first new])
-      expect(@vault.sessions).to eq(['new'])
-    end
-
-    it 'stops revoking sessions after Vault rejects the token' do
-      @vault.sessions = %w[first second third]
-      attempted = []
-      allow(vault_sys).to receive(:revoke) do |lease_id:|
-        attempted << lease_id
-        raise Legion::Crypt::Vault::HTTPClientError.new(code: 403, errors: ['permission denied', 'invalid token'])
-      end
-      denied_clients = {}.compare_by_identity
-
-      expect(@vault.close_sessions(denied_clients: denied_clients)).to be(false)
-      expect(attempted).to eq(['first'])
-      expect(denied_clients).to have_key(default_client)
-    end
-
-    it 'renews tracked sessions rather than cluster tokens when clusters are connected' do
-      @vault.sessions = ['session']
-      allow(@vault).to receive(:connected_clusters).and_return(primary: { token: 'cluster-token', connected: true })
-      allow(vault_sys).to receive(:renew)
-      expect(default_client).not_to receive(:auth_token)
-
-      expect(@vault.renew_sessions).to eq(['session'])
-      expect(vault_sys).to have_received(:renew).with(lease_id: 'session')
+      expect(described_class.shutdown).to be(true)
+      expect(requests.size).to eq(requests_after_first)
     end
   end
 
-  # Multi-cluster KV routing: kv_client / logical_client helpers
-  #
-  # The test object extends both Vault and Vault::Cluster so that connected_clusters
-  # and vault_client are available, mirroring how Legion::Crypt composes them.
-  describe 'multi-cluster client routing' do
+  # KV/logical routing: requests dispatch through the ACTIVE session for the
+  # selected cluster (the session is the Vault HTTP endpoint).
+  describe 'client routing' do
     before do
-      @original_vault_settings = Legion::Settings[:crypt][:vault]
-      Legion::Settings[:crypt][:vault] = Legion::Crypt::Settings.vault.merge(kv_path: kv_path)
+      stub_boot_wire
+      Legion::Settings[:crypt][:vault][:default] = :primary
+      configure_cluster(:primary, address: 'http://vault-primary.example:8200', token: 'primary-token')
+      configure_cluster(:secondary, address: 'http://vault-secondary.example:8200', token: 'secondary-token')
+      described_class.start
     end
 
-    after { Legion::Settings[:crypt][:vault] = @original_vault_settings }
+    def kv_v2_body(data)
+      json_response(data: { data: { data: data, metadata: { version: 1 } } })
+    end
 
-    let(:kv_path) { 'legion' }
-    let(:mock_kv)      { double('kv') }
-    let(:mock_logical) { double('logical') }
-    let(:mock_cluster_client) do
-      dbl = instance_double(Legion::Crypt::Vault::Client)
-      allow(dbl).to receive(:kv).with(mount: kv_path).and_return(mock_kv)
-      allow(dbl).to receive(:logical).and_return(mock_logical)
+    describe '#get' do
+      it 'reads through the default cluster session' do
+        stubs.get('/v1/legion/data/mypath') do |env|
+          expect(env.request_headers['X-Vault-Token']).to eq('primary-token')
+          kv_v2_body({ value: 'secret_val' })
+        end
+
+        expect(described_class.get('mypath')).to eq(value: 'secret_val')
+      end
+
+      it 'returns nil when the path does not exist' do
+        stubs.get('/v1/legion/data/missing') { json_response(status: 404) }
+
+        expect(described_class.get('missing')).to be_nil
+      end
+
+      it 'routes an explicit cluster selection through that cluster session' do
+        stubs.get('/v1/legion/data/mypath') do |env|
+          expect(env.request_headers['X-Vault-Token']).to eq('secondary-token')
+          kv_v2_body({ value: 'secondary' })
+        end
+
+        expect(described_class.get('mypath', cluster_name: :secondary)).to eq(value: 'secondary')
+      end
+
+      it 'raises when the requested cluster has no session' do
+        expect { described_class.get('mypath', cluster_name: :missing) }
+          .to raise_error(ArgumentError, /not connected/)
+      end
+    end
+
+    describe '#write' do
+      it 'writes through the cluster kv client' do
+        stubs.put('/v1/legion/data/mypath') do |env|
+          expect(Legion::JSON.load(env.body)).to eq(data: { key: 'val' })
+          json_response
+        end
+
+        described_class.write('mypath', key: 'val')
+      end
+    end
+
+    describe '#exist?' do
+      it 'is true when metadata exists' do
+        stubs.get('/v1/legion/metadata/mypath') { json_response(data: { version: 1 }) }
+
+        expect(described_class.exist?('mypath')).to be(true)
+      end
+
+      it 'is false when metadata is missing' do
+        stubs.get('/v1/legion/metadata/gone') { json_response(status: 404) }
+
+        expect(described_class.exist?('gone')).to be(false)
+      end
+    end
+
+    describe '#delete' do
+      it 'deletes through the cluster logical client' do
+        stubs.delete('/v1/secret/mypath') { json_response }
+
+        expect(described_class.delete('secret/mypath')).to eq(success: true, path: 'secret/mypath')
+      end
+
+      it 'returns success: false on error' do
+        stubs.delete('/v1/secret/mypath') { json_response(data: { errors: ['permission denied'] }, status: 403) }
+
+        result = described_class.delete('secret/mypath')
+        expect(result[:success]).to be(false)
+        expect(result[:error]).to match(/permission denied/)
+      end
+    end
+
+    describe '#read (logical)' do
+      it 'reads through the cluster logical client and preserves lease metadata' do
+        stubs.get('/v1/database/creds/myrole') do
+          json_response(data: { data: { token: 'abc' }, lease_id: 'database/creds/myrole/lease-1',
+                                lease_duration: 3600, renewable: true })
+        end
+
+        expect(described_class.read('database/creds/myrole')).to eq(token: 'abc')
+      end
+    end
+  end
+
+  context 'legacy single-cluster configuration' do
+    before do
+      stub_boot_wire
+      Legion::Settings[:crypt][:vault][:token] = 'legacy-token'
+      described_class.start
+    end
+
+    it 'routes KV reads through the default session installed in the nil slot' do
+      stubs.get('/v1/legion/data/mypath') do |env|
+        expect(env.request_headers['X-Vault-Token']).to eq('legacy-token')
+        json_response(data: { data: { data: { value: 'legacy' }, metadata: { version: 1 } } })
+      end
+
+      expect(described_class.get('mypath')).to eq(value: 'legacy')
+    end
+  end
+
+  describe 'token death recovery' do
+    def recovery_grant(token)
+      Legion::Crypt::Vault::Grant.new(data: { client_token: token, lease_duration: 3600, renewable: true,
+                                                     metadata: { username: 'recovery@example.com' } })
+    end
+
+    let(:strategy) do
+      dbl = double('auth strategy')
+      allow(dbl).to receive(:authenticate)
+        .and_return(recovery_grant('recovery-old-token'), recovery_grant('recovery-new-token'))
       dbl
     end
 
-    # A host object that mixes in both modules so connected_clusters and
-    # vault_client are available alongside the Vault KV methods.
-    let(:host) do
-      obj = Object.new
-      obj.extend(Legion::Crypt::Vault::Cluster)
-      obj.extend(Legion::Crypt::Vault)
-      obj.sessions = []
-      obj
+    before do
+      stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
+      stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+      stubs.put('/v1/auth/token/revoke-self') { json_response }
+      Legion::Settings[:crypt][:vault][:default] = :primary
+      Legion::Settings[:crypt][:vault][:clusters][:primary] = {
+        protocol: 'http', address: 'http://vault-primary.example:8200', port: 8200, token: nil, auth_method: 'kerberos'
+      }
+      allow(Legion::Crypt::Vault::Auth::Kerberos).to receive(:new).and_return(strategy)
     end
 
-    context 'when clusters are connected' do
-      before do
-        allow(host).to receive(:connected_clusters).and_return({ primary: { token: 'tok', connected: true } })
-        allow(host).to receive(:selected_connected_cluster_name).with(nil).and_return(:primary)
-        allow(host).to receive(:vault_client).with(:primary).and_return(mock_cluster_client)
-      end
+    it 'boots the kerberos session in the active role and mints a candidate successor when its token dies' do
+      described_class.start
+      active = described_class.active_session(cluster_name: :primary)
+      expect(active.token).to eq('recovery-old-token')
+      # Boot installs into the active slot: the session's role is :active, where
+      # rotation and token-dead recovery live.
+      expect(active.send(:role)).to eq(:active)
 
-      describe '#get' do
-        it 'reads through the cluster kv client' do
-          secret = double('secret', data: { value: 'secret_val' })
-          allow(mock_kv).to receive(:read).with(path: 'mypath').and_return(secret)
-          result = host.get('mypath')
-          expect(result).to eq({ value: 'secret_val' })
-        end
+      active.send(:mark_token_rejected)
 
-        it 'returns nil when the cluster kv client returns nil' do
-          allow(mock_kv).to receive(:read).with(path: 'missing').and_return(nil)
-          expect(host.get('missing')).to be_nil
-        end
-      end
+      active.send(:next_step).call
 
-      describe '#write' do
-        it 'writes through the cluster kv client' do
-          expect(mock_kv).to receive(:write).with(path: 'mypath', data: { key: 'val' })
-          host.write('mypath', key: 'val')
-        end
-      end
+      candidate = described_class.candidate_session(cluster_name: :primary)
+      expect(candidate).not_to be_nil
+      expect(candidate.token).to eq('recovery-new-token')
+    end
+  end
 
-      describe '#exist?' do
-        it 'reads metadata through the cluster kv client' do
-          allow(mock_kv).to receive(:read_metadata).with(path: 'mypath').and_return(double('meta'))
-          expect(host.exist?('mypath')).to be true
-        end
-
-        it 'returns false when metadata is nil' do
-          allow(mock_kv).to receive(:read_metadata).with(path: 'gone').and_return(nil)
-          expect(host.exist?('gone')).to be false
-        end
-      end
-
-      describe '#delete' do
-        it 'deletes through the cluster logical client' do
-          allow(mock_logical).to receive(:delete).with(path: 'secret/mypath').and_return(nil)
-          result = host.delete('secret/mypath')
-          expect(result[:success]).to be true
-        end
-
-        it 'returns success: false on error' do
-          allow(mock_logical).to receive(:delete).and_raise(StandardError, 'permission denied')
-          result = host.delete('secret/mypath')
-          expect(result[:success]).to be false
-          expect(result[:error]).to match(/permission denied/)
-        end
-      end
-
-      describe '#read (logical)' do
-        it 'reads through the cluster logical client' do
-          lease = double('lease', lease_id: nil, data: { token: 'abc' })
-          allow(lease).to receive(:respond_to?).with(:lease_id).and_return(false)
-          allow(mock_logical).to receive(:read).and_return(lease)
-          result = host.read('database/creds/myrole', nil)
-          expect(result).to eq({ token: 'abc' })
-        end
-      end
-
-      describe 'explicit cluster selection' do
-        let(:mock_secondary_kv) { double('kv-secondary') }
-        let(:mock_secondary_logical) { double('logical-secondary') }
-        let(:mock_secondary_client) do
-          dbl = instance_double(Legion::Crypt::Vault::Client)
-          allow(dbl).to receive(:kv).with(mount: kv_path).and_return(mock_secondary_kv)
-          allow(dbl).to receive(:logical).and_return(mock_secondary_logical)
-          dbl
-        end
-
-        before do
-          allow(host).to receive(:connected_clusters).and_return(
-            {
-              primary:   { token: 'tok', connected: true },
-              secondary: { token: 'tok-2', connected: true }
-            }
-          )
-          allow(host).to receive(:selected_connected_cluster_name).with(:secondary).and_return(:secondary)
-          allow(host).to receive(:vault_client).with(:secondary).and_return(mock_secondary_client)
-        end
-
-        it 'routes get through the requested cluster client' do
-          secret = double('secret', data: { value: 'secondary' })
-          allow(mock_secondary_kv).to receive(:read).with(path: 'mypath').and_return(secret)
-
-          expect(host.get('mypath', cluster_name: :secondary)).to eq({ value: 'secondary' })
-        end
-
-        it 'raises when the requested cluster is not connected' do
-          allow(host).to receive(:selected_connected_cluster_name).with(:missing)
-                     .and_raise(ArgumentError, 'Vault cluster not connected: missing')
-
-          expect do
-            host.get('mypath', cluster_name: :missing)
-          end.to raise_error(ArgumentError, /not connected/)
-        end
-      end
+  describe 'handoff consumer gating and promotion' do
+    def gate_grant(token)
+      Legion::Crypt::Vault::Grant.new(data: { client_token: token, lease_duration: 3600, renewable: true,
+                                                     metadata: { username: 'gate@example.com' } })
     end
 
-    context 'when no clusters are configured' do
-      before do
-        allow(host).to receive(:connected_clusters).and_return({})
-      end
+    let(:strategy) do
+      dbl = double('auth strategy')
+      allow(dbl).to receive(:authenticate)
+        .and_return(gate_grant('gate-old-token'), gate_grant('gate-new-token'))
+      dbl
+    end
 
-      let(:global_kv)      { double('global_kv') }
-      let(:global_logical) { double('global_logical') }
+    before do
+      stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
+      stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+      stubs.put('/v1/auth/token/revoke-self') { json_response }
+      Legion::Settings[:crypt][:vault][:default] = :primary
+      Legion::Settings[:crypt][:vault][:clusters][:primary] = {
+        protocol: 'http', address: 'http://vault-primary.example:8200', port: 8200, token: nil, auth_method: 'kerberos'
+      }
+      allow(Legion::Crypt::Vault::Auth::Kerberos).to receive(:new).and_return(strategy)
+    end
 
-      before do
-        allow(host).to receive(:vault_client).and_return(default_client)
-        allow(default_client).to receive(:kv).with(mount: kv_path).and_return(global_kv)
-        allow(default_client).to receive(:logical).and_return(global_logical)
-      end
+    def boot_with_candidate
+      described_class.start
+      active = described_class.active_session(cluster_name: :primary)
+      active.send(:mark_token_rejected)
+      active.send(:next_step).call
+      [active, described_class.candidate_session(cluster_name: :primary)]
+    end
 
-      describe '#get' do
-        it 'reads through the default core client' do
-          secret = double('secret', data: { val: 1 })
-          allow(global_kv).to receive(:read).with(path: 'mypath').and_return(secret)
-          expect(host.get('mypath')).to eq({ val: 1 })
-        end
-      end
+    it 'entitles the candidate, not the superseded active, to drive the consumer during a handoff' do
+      active, candidate = boot_with_candidate
 
-      describe '#write' do
-        it 'writes through the default core client' do
-          expect(global_kv).to receive(:write).with(path: 'mypath', data: { x: 1 })
-          host.write('mypath', x: 1)
-        end
-      end
+      expect(described_class.publish_entitled?(cluster_name: :primary, session: candidate)).to be(true)
+      expect(described_class.publish_entitled?(cluster_name: :primary, session: active)).to be(false)
+      # A session outside the registry (standalone) has no handoff state to lose.
+      expect(described_class.publish_entitled?(cluster_name: :absent, session: active)).to be(true)
+    end
 
-      describe '#exist?' do
-        it 'checks metadata through the default core client' do
-          allow(global_kv).to receive(:read_metadata).with(path: 'mypath').and_return(double('meta'))
-          expect(host.exist?('mypath')).to be true
-        end
-      end
+    it 'promotes the waiting candidate at the deadline without crashing the forced commit' do
+      _active, candidate = boot_with_candidate
+
+      described_class.request_promotion(cluster_name: :primary)
+
+      expect(described_class.active_session(cluster_name: :primary)).to equal(candidate)
+    end
+
+    it 'reissues leases deferred during the handoff once the candidate commits' do
+      _active, candidate = boot_with_candidate
+
+      described_class.send(:defer_reissue, :postgresql)
+      expect(candidate).to receive(:reissue_lease).with(:postgresql)
+
+      described_class.request_promotion(cluster_name: :primary)
     end
   end
 end
@@ -420,30 +403,66 @@ RSpec.describe Legion::Crypt, 'configured KV mounts' do
     Legion::Settings.set_prop(:crypt, original)
   end
 
+  let(:stubs) { Faraday::Adapter::Test::Stubs.new }
+  let(:lookup_body) { { ttl: 3600, renewable: true, explicit_max_ttl: 0, policies: [], path: '' } }
+
+  before do
+    allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+      original.call(**options) do |builder|
+        configure.call(builder)
+        builder.adapter :test, stubs
+      end
+    end
+    stubs.get('/v1/sys/health') { json_response(data: { initialized: true, sealed: false }) }
+    stubs.get('/v1/auth/token/lookup-self') { json_response(data: lookup_body) }
+  end
+
+  after do
+    Legion::Crypt::Vault.slots.each_value do |record|
+      record.values_at(:active, :candidate, :retiring).compact.each do |session|
+        session.destroy_everything!(deadline: Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2)
+      end
+    end
+    Legion::Crypt::Vault.slots.clear
+  end
+
+  def json_response(data: {}, status: 200, **)
+    [status, { 'Content-Type' => 'application/json' }, data.empty? ? '' : Legion::JSON.dump(data)]
+  end
+
   [false, true].each do |clustered|
     it "round trips secrets on the configured mount with clustered=#{clustered}" do
       Legion::Settings[:crypt][:vault].merge!(
-        kv_path: 'private', default: clustered ? :primary : nil,
-        clusters: clustered ? { primary: { connected: true, token: 'fixture-token' } } : {}
+        kv_path: 'private', token: 'fixture-token',
+        default: clustered ? :primary : nil,
+        clusters: if clustered
+                    { primary: { protocol: 'http', address: 'http://vault-primary.example:8200',
+                                                             port: 8200, token: 'fixture-token' } }
+                  else
+                    {}
+                  end
       )
-      endpoint = instance_double(Legion::Crypt::Vault::Client)
-      allow(described_class).to receive(:vault_client).and_return(endpoint)
-      mounts = { 'private' => {}, nil => {} }
-      clients = mounts.transform_values do |records|
-        kv = double('mounted KV store')
-        allow(kv).to receive(:write) { |path:, data:| records[path] = data }
-        allow(kv).to receive(:read) { |path:| records.key?(path) ? double(data: records[path]) : nil }
-        allow(kv).to receive(:read_metadata) { |path:| records.key?(path) ? { version: 1 } : nil }
-        kv
+      stored = nil
+      written = []
+      stubs.put('/v1/private/data/worker') do |env|
+        written << Legion::JSON.load(env.body)
+        stored = written.last[:data]
+        json_response
       end
-      allow(endpoint).to receive(:kv) { |mount:| clients.fetch(mount) }
+      stubs.get('/v1/private/data/worker') do
+        stored ? json_response(data: { data: { data: stored, metadata: { version: 1 } } }) : json_response(status: 404)
+      end
+      stubs.get('/v1/private/metadata/worker') do
+        stored ? json_response(data: { version: 1 }) : json_response(status: 404)
+      end
+
+      Legion::Crypt::Vault.start
 
       expect(described_class.exist?('worker')).to be(false)
       described_class.write('worker', password: 'fixture-secret')
       expect(described_class.get('worker')).to eq(password: 'fixture-secret')
       expect(described_class.exist?('worker')).to be(true)
-      expect(mounts['private']).to eq('worker' => { password: 'fixture-secret' })
-      expect(mounts[nil]).to be_empty
+      expect(written).to eq([{ data: { password: 'fixture-secret' } }])
     end
   end
 end

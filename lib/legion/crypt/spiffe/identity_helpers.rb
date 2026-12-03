@@ -22,9 +22,9 @@ module Legion
         # @param svid [X509Svid] An X509Svid whose key_pem is populated.
         # @return [String] Base64-encoded DER signature.
         def sign_with_svid(data, svid:)
-          raise SvidError, 'Cannot sign: SVID is nil' if svid.nil?
-          raise SvidError, "Cannot sign: SVID '#{svid.spiffe_id}' has expired" if svid.expired?
-          raise SvidError, 'Cannot sign: SVID private key is missing' if svid.key_pem.nil?
+          raise Legion::Crypt::Spiffe::SvidError, 'Cannot sign: SVID is nil' if svid.nil?
+          raise Legion::Crypt::Spiffe::SvidError, "Cannot sign: SVID '#{svid.spiffe_id}' has expired" if svid.expired?
+          raise Legion::Crypt::Spiffe::SvidError, 'Cannot sign: SVID private key is missing' if svid.key_pem.nil?
 
           key       = OpenSSL::PKey.read(svid.key_pem)
           digest    = OpenSSL::Digest.new('SHA256')
@@ -43,9 +43,9 @@ module Legion
         # @param svid [X509Svid] The SVID whose public certificate is used for verification.
         # @return [Boolean] true if the signature is valid.
         def verify_svid_signature(data, signature_b64:, svid:)
-          raise SvidError, 'Cannot verify: SVID is nil' if svid.nil?
-          raise SvidError, "Cannot verify: SVID '#{svid.spiffe_id}' has expired" if svid.expired?
-          raise SvidError, 'Cannot verify: SVID certificate is missing' if svid.cert_pem.nil?
+          raise Legion::Crypt::Spiffe::SvidError, 'Cannot verify: SVID is nil' if svid.nil?
+          raise Legion::Crypt::Spiffe::SvidError, "Cannot verify: SVID '#{svid.spiffe_id}' has expired" if svid.expired?
+          raise Legion::Crypt::Spiffe::SvidError, 'Cannot verify: SVID certificate is missing' if svid.cert_pem.nil?
 
           cert      = OpenSSL::X509::Certificate.new(svid.cert_pem)
           digest    = OpenSSL::Digest.new('SHA256')
@@ -75,14 +75,14 @@ module Legion
 
             uri = entry.sub('URI:', '')
             return Legion::Crypt::Spiffe.parse_id(uri)
-          rescue InvalidSpiffeIdError => e
-            handle_exception(e, level: :debug, operation: 'crypt.spiffe.extract_spiffe_id_from_cert', san_entry: entry)
+          rescue Legion::Crypt::Spiffe::InvalidSpiffeIdError => e
+            handle_exception(e, level: :warn, operation: 'crypt.spiffe.extract_spiffe_id_from_cert', san_entry: entry)
             next
           end
 
           nil
         rescue OpenSSL::X509::CertificateError => e
-          handle_exception(e, level: :debug, operation: 'crypt.spiffe.extract_spiffe_id_from_cert')
+          handle_exception(e, level: :warn, operation: 'crypt.spiffe.extract_spiffe_id_from_cert')
           nil
         end
 
@@ -94,7 +94,7 @@ module Legion
         # @param svid [X509Svid] SVID whose bundle_pem contains the trust anchor.
         # @return [Boolean]
         def trusted_cert?(cert_pem, svid:)
-          raise SvidError, 'Cannot check trust: SVID is nil' if svid.nil?
+          raise Legion::Crypt::Spiffe::SvidError, 'Cannot check trust: SVID is nil' if svid.nil?
           return false if svid.bundle_pem.nil?
 
           store = OpenSSL::X509::Store.new

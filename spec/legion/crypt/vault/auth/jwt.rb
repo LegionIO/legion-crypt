@@ -4,11 +4,9 @@ require 'spec_helper'
 require 'legion/crypt/vault/auth/jwt'
 
 RSpec.describe Legion::Crypt::Vault::Auth::JWT do
-  let(:client) { double('Vault client', logical: logical, auth_token: auth_token) }
-  let(:logical) { double('Vault logical') }
-  let(:auth_token) { double('AuthToken') }
+  let(:host) { double('session host') }
   let(:auth_response) do
-    Legion::Crypt::Vault::Client::Auth.new(data: { client_token: 'hvs.jwt-token', lease_duration: 3600, renewable: true,
+    Legion::Crypt::Vault::Grant.new(data: { client_token: 'hvs.jwt-token', lease_duration: 3600, renewable: true,
                                                    policies: %w[worker], metadata: { username: 'legion-worker' } })
   end
   let(:secret) { double('Secret', auth: auth_response) }
@@ -24,24 +22,24 @@ RSpec.describe Legion::Crypt::Vault::Auth::JWT do
   end
 
   it 'presents the JWT to the configured role and stores the grant' do
-    expect(logical).to receive(:write)
+    expect(host).to receive(:logical_write)
       .with(path: 'auth/jwt/login', data: { role: 'legion-worker', jwt: 'signed.jwt.here' })
       .and_return(secret)
 
-    auth.authenticate(client: client, jwt: 'signed.jwt.here')
+    auth.authenticate(host: host, jwt: 'signed.jwt.here')
 
     expect(auth.grant).to equal(auth_response)
   end
 
   it 'raises AuthError when the login returns no auth data' do
-    allow(logical).to receive(:write).and_return(double('Secret', auth: nil))
+    allow(host).to receive(:logical_write).and_return(double('Secret', auth: nil))
 
-    expect { auth.authenticate(client: client, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
+    expect { auth.authenticate(host: host, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
   end
 
   it 'wraps a Vault HTTP error in AuthError' do
-    allow(logical).to receive(:write).and_raise(Legion::Crypt::Vault::HTTPServerError.new(code: 503))
+    allow(host).to receive(:logical_write).and_raise(Legion::Crypt::Vault::HTTPServerError.new(code: 503))
 
-    expect { auth.authenticate(client: client, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
+    expect { auth.authenticate(host: host, jwt: 'signed.jwt.here') }.to raise_error(Legion::Crypt::Vault::Auth::AuthError)
   end
 end

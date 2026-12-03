@@ -50,11 +50,11 @@ RSpec.describe Legion::Crypt::Mtls do
   end
 
   describe '.issue_cert' do
-    let(:vault_logical) { instance_double(Legion::Crypt::Vault::Client::Logical) }
+    let(:vault_client) { double('core Vault client') }
 
     before do
-      allow(Legion::Crypt).to receive(:vault_client).and_return(double('core Vault client', logical: vault_logical))
-      allow(vault_logical).to receive(:write).and_return(vault_response)
+      allow(Legion::Crypt).to receive(:vault_client).and_return(vault_client)
+      allow(vault_client).to receive(:logical_write).and_return(vault_response)
     end
 
     it 'returns expiry as a Time' do
@@ -63,7 +63,7 @@ RSpec.describe Legion::Crypt::Mtls do
     end
 
     it 'accepts a custom ttl override' do
-      expect(vault_logical).to receive(:write).with(
+      expect(vault_client).to receive(:logical_write).with(
         path: anything,
         data: hash_including(ttl: '4h')
       ).and_return(vault_response)
@@ -72,7 +72,7 @@ RSpec.describe Legion::Crypt::Mtls do
 
     it 'includes ip_sans with local IP' do
       ip = described_class.local_ip
-      expect(vault_logical).to receive(:write).with(
+      expect(vault_client).to receive(:logical_write).with(
         path: anything,
         data: hash_including(ip_sans: ip)
       ).and_return(vault_response)
@@ -81,7 +81,7 @@ RSpec.describe Legion::Crypt::Mtls do
 
     it 'preserves Vault issuance failures' do
       failure = RuntimeError.new('issuance unavailable')
-      allow(vault_logical).to receive(:write).and_raise(failure)
+      allow(vault_client).to receive(:logical_write).and_raise(failure)
       expect { described_class.issue_cert(common_name: 'x') }.to(raise_error { |error| expect(error).to equal(failure) })
     end
   end

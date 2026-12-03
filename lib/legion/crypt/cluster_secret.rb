@@ -30,19 +30,18 @@ module Legion
             next
           end
 
-          set_cluster_secret(result, method != :from_vault)
+          set_cluster_secret(value: result, push_to_vault: method != :from_vault)
           return result
         end
         return unless only_member? == true
 
         key = generate_secure_random
-        set_cluster_secret(key)
+        set_cluster_secret(value: key)
         log.info 'Cluster secret generated locally because this node is the only member'
         key
       end
 
       def from_vault
-        return nil unless Legion::Crypt.respond_to?(:get) && Legion::Crypt.respond_to?(:exist?)
         return nil unless Legion::Settings[:crypt][:vault][:read_cluster_secret]
         return nil unless Legion::Settings[:crypt][:vault][:connected]
         return nil unless Legion::Crypt.exist?(cluster_secret_vault_path)
@@ -71,7 +70,8 @@ module Legion
         start = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC)
         deadline = start + cluster_secret_timeout
         Legion::Transport::Messages::RequestClusterSecret.new.publish
-        sleep_time = 0.001
+        crypt = Legion::Settings[:crypt]
+        sleep_time = crypt[:cluster_secret_poll_start]
         while from_settings.nil?
           raise InitializationError, 'Cluster secret initialization cancelled during shutdown' if Legion::Settings[:client]&.dig(:shutting_down)
 
@@ -79,7 +79,7 @@ module Legion
           break unless remaining.positive?
 
           sleep([sleep_time, remaining].min)
-          sleep_time = [sleep_time * 2, 0.5].min
+          sleep_time = [sleep_time * 2, crypt[:cluster_secret_poll_max]].min
         end
 
         unless from_settings.nil?
@@ -113,7 +113,7 @@ module Legion
         nil
       end
 
-      def set_cluster_secret(value, push_to_vault = true) # rubocop:disable Style/OptionalBooleanParameter
+      def set_cluster_secret(value:, push_to_vault: true, **)
         raise TypeError unless validate_hex(value)
 
         Legion::Settings[:crypt][:cluster_secret] = value.dup.freeze

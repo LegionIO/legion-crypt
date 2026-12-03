@@ -9,7 +9,7 @@ module Legion
       extend Legion::Logging::Helper
 
       class << self
-        def create(agent_id:, capabilities:, state:, private_key:)
+        def create(agent_id:, capabilities:, state:, private_key:, **)
           claim = {
             agent_id:     agent_id,
             capabilities: Array(capabilities),
@@ -28,7 +28,7 @@ module Legion
           raise
         end
 
-        def verify(claim_hash:, signature_hex:, public_key:)
+        def verify(claim_hash:, signature_hex:, public_key:, **)
           payload = Legion::JSON.dump(claim_hash)
           signature = [signature_hex].pack('H*')
           result = Legion::Crypt::Ed25519.verify(payload, signature, public_key)
@@ -45,7 +45,8 @@ module Legion
           raise
         end
 
-        def fresh?(claim_hash, max_age_seconds: 300)
+        def fresh?(claim_hash, max_age_seconds: nil, **)
+          max_age_seconds ||= Legion::Settings[:crypt][:attestation][:max_age_seconds]
           timestamp = Time.parse(claim_hash[:timestamp])
           Time.now.utc - timestamp < max_age_seconds
         rescue StandardError => e

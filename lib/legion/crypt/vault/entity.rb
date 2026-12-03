@@ -11,11 +11,11 @@ module Legion
 
         # Create or lookup a Vault entity for a Legion principal.
         # Returns the Vault entity ID string, or nil on failure.
-        def self.ensure_entity(principal_id:, canonical_name:, metadata: {})
+        def self.ensure_entity(principal_id:, canonical_name:, metadata: {}, **)
           existing = find_by_name(canonical_name: canonical_name)
           return existing if existing
 
-          response = Legion::Crypt.vault_client.logical.write(
+          response = Legion::Crypt.vault_client.logical_write(
             path: 'identity/entity',
             data: {
               name:     "legion-#{canonical_name}",
@@ -34,14 +34,15 @@ module Legion
 
         # Create an alias linking an auth method mount to the entity.
         # Idempotent — swallows "already exists" 4xx errors.
-        def self.ensure_alias(entity_id:, mount_accessor:, alias_name:)
-          Legion::Crypt.vault_client.logical.write(
+        def self.ensure_alias(entity_id:, mount_accessor:, alias_name:, **)
+          Legion::Crypt.vault_client.logical_write(
             path: 'identity/entity-alias',
             data: { name: alias_name, canonical_id: entity_id, mount_accessor: mount_accessor }
           )
         rescue Legion::Crypt::Vault::HTTPClientError => e
           if e.message.include?('already exists')
-            log.debug 'Vault entity alias already exists (idempotent)'
+            # Idempotent hit — still a structured event, never a silent branch.
+            handle_exception(e, level: :warn, operation: 'crypt.vault_entity.ensure_alias.exists', alias_name: alias_name)
           else
             handle_exception(e, level: :warn, operation: 'crypt.vault_entity.ensure_alias', alias_name: alias_name)
           end
@@ -53,8 +54,8 @@ module Legion
 
         # Look up a Vault entity by its Legion canonical name.
         # Returns the Vault entity ID string, or nil if not found.
-        def self.find_by_name(canonical_name:)
-          response = Legion::Crypt.vault_client.logical.read(path: "identity/entity/name/legion-#{canonical_name}")
+        def self.find_by_name(canonical_name:, **)
+          response = Legion::Crypt.vault_client.logical_read(path: "identity/entity/name/legion-#{canonical_name}")
           extract_id(response)
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'crypt.vault_entity.find_by_name', canonical_name: canonical_name)

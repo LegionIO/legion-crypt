@@ -5,7 +5,7 @@ module Legion
     module Vault
       module Auth
         # Kerberos (SPNEGO) auth. The SPNEGO token is sent as the HTTP Authorization header and
-        # the client keeps its configured namespace. Can re-authenticate from the ticket cache.
+        # the host session keeps its configured namespace. Can re-authenticate from the ticket cache.
         class Kerberos
           include Legion::Crypt::Vault::Auth
 
@@ -15,8 +15,9 @@ module Legion
             true
           end
 
-          # Issues a grant from the current Kerberos ticket.
-          def authenticate(client:, **)
+          # Issues a grant from the current Kerberos ticket. `host` is the session
+          # (or bare Client-module host) that makes the HTTP call.
+          def authenticate(host:, **)
             raise GemMissingError, 'lex-kerberos gem is required for Kerberos auth' unless spnego_available?
 
             kerberos = cluster_config[:kerberos]
@@ -24,16 +25,16 @@ module Legion
             raise AuthError, 'Kerberos service_principal is not configured' unless service_principal
 
             spnego_token = obtain_spnego_token(service_principal: service_principal)
-            data = client.put(path: kerberos[:auth_path], body: '{}',
-                              headers: { 'Authorization' => "Negotiate #{spnego_token}" })
-            install_grant(Legion::Crypt::Vault::Client::Secret.decode(data: data))
+            data = host.put(path: kerberos[:auth_path], body: '{}',
+                            headers: { 'Authorization' => "Negotiate #{spnego_token}" })
+            install_grant(Legion::Crypt::Vault::Secret.decode(data: data))
           rescue Legion::Crypt::Vault::HTTPError => e
             raise AuthError, "Vault Kerberos auth failed: #{e.message}"
           end
 
           # Re-authenticates from the ticket cache to produce a replacement grant.
-          def reauth(client:, **)
-            authenticate(client: client)
+          def reauth(host:, **)
+            authenticate(host: host)
           end
 
           private

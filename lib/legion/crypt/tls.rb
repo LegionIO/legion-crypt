@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'legion/logging/helper'
+require 'legion/settings/resolver'
 
 module Legion
   module Crypt
@@ -83,11 +84,7 @@ module Legion
         def resolve_uri(value)
           return nil if value.nil?
 
-          if defined?(Legion::Settings::Resolver)
-            Legion::Settings::Resolver.resolve_value(value)
-          else
-            value
-          end
+          Legion::Settings::Resolver.resolve_value(value)
         rescue StandardError => e
           handle_exception(e, level: :warn, operation: 'crypt.tls.resolve_uri')
           raise

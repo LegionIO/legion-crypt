@@ -7,6 +7,8 @@ module Legion
       @mutex = Mutex.new
 
       class << self
+        include Legion::Logging::Helper
+
         def read(path)
           @mutex.synchronize { @store[path]&.dup }
         end

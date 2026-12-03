@@ -332,7 +332,9 @@ RSpec.describe Legion::Crypt::JWT do
 
     [[], nil].each do |header|
       it "rejects a #{header.class} header through the JWT error boundary before fetching keys" do
-        malformed = "#{Base64.urlsafe_encode64(JSON.generate(header), padding: false)}.e30.c2ln"
+        # 'null' is the exact wire literal — Legion::JSON.dump(nil) would emit '{}'
+        payload = header.nil? ? 'null' : Legion::JSON.dump(header)
+        malformed = "#{Base64.urlsafe_encode64(payload, padding: false)}.e30.c2ln"
         expect(Legion::Crypt::JwksClient).not_to receive(:find_key)
         expect do
           described_class.verify_with_jwks(malformed, jwks_url: jwks_url, issuers: ['issuer'], audience: 'audience')
@@ -346,7 +348,7 @@ RSpec.describe Legion::Crypt::JWT do
       { 'kid' => 'fixture', 'alg' => 'none' }
     ].each do |header|
       it "rejects malformed header fields #{header.inspect} before fetching keys" do
-        malformed = "#{Base64.urlsafe_encode64(JSON.generate(header), padding: false)}.e30.c2ln"
+        malformed = "#{Base64.urlsafe_encode64(Legion::JSON.dump(header), padding: false)}.e30.c2ln"
         expect(Legion::Crypt::JwksClient).not_to receive(:find_key)
         expect do
           described_class.verify_with_jwks(malformed, jwks_url: jwks_url, issuers: ['issuer'], audience: 'audience')

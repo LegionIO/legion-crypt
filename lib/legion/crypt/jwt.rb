@@ -2,6 +2,7 @@
 
 require 'jwt'
 require 'securerandom'
+require 'legion/json'
 require 'legion/logging/helper'
 require 'legion/crypt/jwks_client'
 
@@ -17,7 +18,12 @@ module Legion
 
       extend Legion::Logging::Helper
 
-      def self.issue(payload, signing_key:, algorithm: 'HS256', ttl: 3600, issuer: 'legion')
+      def self.issue(payload, signing_key:, algorithm: nil, ttl: nil, issuer: nil, **)
+        jwt = Legion::Settings[:crypt][:jwt]
+        algorithm ||= jwt[:default_algorithm]
+        ttl ||= jwt[:default_ttl]
+        issuer ||= jwt[:issuer]
+
         validate_algorithm!(algorithm)
 
         now = Time.now.to_i
@@ -36,20 +42,21 @@ module Legion
         raise
       end
 
-      def self.issue_identity_token(signing_key:, extra_claims: {}, algorithm: 'HS256', ttl: 3600, issuer: 'legion')
+      def self.issue_identity_token(signing_key:, extra_claims: {}, algorithm: nil, ttl: nil, issuer: nil, **)
         unless defined?(Legion::Identity::Process) && Legion::Identity::Process.resolved?
           raise ArgumentError,
                 'Identity::Process not resolved'
         end
 
         identity = Legion::Identity::Process.identity_hash
+        max_groups = Legion::Settings[:crypt][:jwt][:max_identity_groups]
         identity_fields = {
           sub:            identity[:canonical_name],
           principal_id:   identity[:id],
           canonical_name: identity[:canonical_name],
           kind:           identity[:kind].to_s,
           mode:           identity[:mode].to_s,
-          groups:         (identity[:groups] || [])[0, 50]
+          groups:         (identity[:groups] || [])[0, max_groups]
         }
         normalized_extra_claims = symbolize_keys(extra_claims || {}).reject do |key, _value|
           identity_fields.key?(key)
@@ -60,10 +67,11 @@ module Legion
       end
 
       def self.verify(token, verification_key:, **opts)
-        algorithm = opts.fetch(:algorithm, 'HS256')
-        verify_expiration = opts.fetch(:verify_expiration, true)
-        verify_issuer = opts.fetch(:verify_issuer, true)
-        issuer = opts.fetch(:issuer, 'legion')
+        jwt = Legion::Settings[:crypt][:jwt]
+        algorithm = opts.fetch(:algorithm) { jwt[:default_algorithm] }
+        verify_expiration = opts.fetch(:verify_expiration) { jwt[:verify_expiration] }
+        verify_issuer = opts.fetch(:verify_issuer) { jwt[:verify_issuer] }
+        issuer = opts.fetch(:issuer) { jwt[:issuer] }
 
         validate_algorithm!(algorithm)
 
@@ -80,22 +88,19 @@ module Legion
         result
       rescue ::JWT::ExpiredSignature => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify.expired', algorithm: algorithm)
-        log.warn 'JWT verify failed: token has expired'
         raise ExpiredTokenError, 'token has expired'
       rescue ::JWT::VerificationError, ::JWT::IncorrectAlgorithm => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify.signature', algorithm: algorithm)
-        log.warn 'JWT verify failed: signature verification failed'
         raise InvalidTokenError, 'token signature verification failed'
       rescue ::JWT::DecodeError => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify.decode', algorithm: algorithm)
-        log.warn "JWT verify failed: #{e.message}"
         raise DecodeError, "failed to decode token: #{e.message}"
       rescue StandardError => e
         handle_exception(e, level: :error, operation: 'crypt.jwt.verify', algorithm: algorithm)
         raise
       end
 
-      def self.decode(token)
+      def self.decode(token, **)
         payload, _header = ::JWT.decode(token, nil, false)
         symbolize_keys(payload)
       rescue ::JWT::DecodeError => e
@@ -108,8 +113,8 @@ module Legion
 
       def self.verify_with_jwks(token, jwks_url:, **opts)
         header = decode_header(token)
-        kid = header['kid']
-        algorithm = header['alg']
+        kid = header[:kid]
+        algorithm = header[:alg]
 
         raise InvalidTokenError, 'token header missing or invalid kid' unless kid.is_a?(String) && !kid.empty?
         raise InvalidTokenError, 'unsupported token algorithm' unless SUPPORTED_ALGORITHMS.include?(algorithm)
@@ -135,23 +140,18 @@ module Legion
         result
       rescue ::JWT::ExpiredSignature => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify_with_jwks.expired', jwks_url: jwks_url, kid: kid)
-        log.warn "JWT JWKS verify failed: token has expired, kid=#{kid}"
         raise ExpiredTokenError, 'token has expired'
       rescue ::JWT::VerificationError, ::JWT::IncorrectAlgorithm => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify_with_jwks.signature', jwks_url: jwks_url, kid: kid)
-        log.warn "JWT JWKS verify failed: signature verification failed, kid=#{kid}"
         raise InvalidTokenError, 'token signature verification failed'
       rescue ::JWT::InvalidIssuerError => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify_with_jwks.issuer', jwks_url: jwks_url, kid: kid)
-        log.warn "JWT JWKS verify failed: issuer not allowed, kid=#{kid}"
         raise InvalidTokenError, 'token issuer not allowed'
       rescue ::JWT::InvalidAudError => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify_with_jwks.audience', jwks_url: jwks_url, kid: kid)
-        log.warn "JWT JWKS verify failed: audience mismatch, kid=#{kid}"
         raise InvalidTokenError, 'token audience mismatch'
       rescue ::JWT::DecodeError => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.verify_with_jwks.decode', jwks_url: jwks_url, kid: kid)
-        log.warn "JWT JWKS verify failed: #{e.message}, kid=#{kid}"
         raise DecodeError, "failed to decode token: #{e.message}"
       rescue StandardError => e
         handle_exception(e, level: :error, operation: 'crypt.jwt.verify_with_jwks', jwks_url: jwks_url, kid: kid)
@@ -163,11 +163,11 @@ module Legion
         raise DecodeError, 'invalid token format' unless parts.size == 3
 
         header_json = Base64.urlsafe_decode64(parts[0])
-        header = ::JSON.parse(header_json)
+        header = Legion::JSON.load(header_json)
         raise DecodeError, 'JWT header must be an object' unless header.is_a?(Hash)
 
         header
-      rescue ::JSON::ParserError, ArgumentError => e
+      rescue Legion::JSON::ParseError, ArgumentError => e
         handle_exception(e, level: :warn, operation: 'crypt.jwt.decode_header')
         raise DecodeError, "failed to decode token header: #{e.message}"
       rescue StandardError => e

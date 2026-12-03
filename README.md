@@ -36,7 +36,7 @@ Discovery checks settings, Vault, and then peers. Random generation requires con
 
 `crypt.cluster_secret_timeout` bounds initialization (default: 5 seconds; finite and positive). `crypt.cluster_length` must be a positive integer (default: 32 bytes). Invalid secrets, discovery failures, and shutdown cancellation raise `Legion::Crypt::ClusterSecret::InitializationError`; encryption and decryption do not proceed with a missing key.
 
-Use `Legion::Crypt.set_cluster_secret(secret)` to validate and install a received secret. Derived keys also detect settings replacement or mutation, so reloads cannot continue using the previous secret.
+Use `Legion::Crypt.set_cluster_secret(value: secret)` to validate and install a received secret. Derived keys also detect settings replacement or mutation, so reloads cannot continue using the previous secret.
 
 ### JWT Tokens
 
@@ -136,15 +136,15 @@ When `vault.token` is set (or via `VAULT_TOKEN_ID` env var), Crypt connects to V
 
 ```ruby
 client = Legion::Crypt.vault_client
-lease = client.logical.read(path: 'database/creds/application')
+lease = client.logical_read(path: 'database/creds/application')
 lease.data # symbol-keyed credentials
-client.sys.renew(lease_id: lease.lease_id)
-client.kv(mount: 'legion').write(path: 'application', data: { enabled: true })
+client.sys_renew(lease_id: lease.lease_id)
+client.kv_write(mount: 'legion', path: 'application', data: { enabled: true })
 ```
 
 The existing `Legion::Crypt.read`, `get`, `write`, and `delete` interfaces are unchanged. Logical reads preserve lease metadata; KV reads unwrap the KV v2 data envelope. Missing reads return `nil`, while HTTP failures raise `Legion::Crypt::Vault::HTTPClientError` (4xx), `HTTPServerError` (5xx), or their `HTTPError` base class with a numeric `code`. Redirects are not followed.
 
-Standalone clients accept `address:`, `token:`, `namespace:`, `timeout:`, and `tls:`. TLS uses the existing `verify: 'peer'`, `'none'`, or `'mutual'` configuration with `ca:`, `cert:`, and `key:` material. CA, certificate, and key values can be PEM or file paths; client identities also accept OpenSSL objects. `shutdown` permanently retires a client, including retained endpoint handles.
+Standalone clients accept `address:`, `token:`, `namespace:`, `timeout:`, and `tls:`. TLS uses the existing `verify: 'peer'`, `'none'`, or `'mutual'` configuration with `ca:`, `cert:`, and `key:` material. CA, certificate, and key values can be PEM or file paths; client identities also accept OpenSSL objects. `shutdown` permanently retires a client: later requests raise `IOError`.
 
 Vault-backed TLS material can resolve through another connected cluster without holding the client-cache lock. Explicit `ca`, `cert`, or `key` references that cannot resolve fail client construction rather than silently falling back to system trust or dropping the identity. Circular TLS dependencies are rejected; bootstrap the source cluster with independently available trust material.
 

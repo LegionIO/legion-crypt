@@ -13,11 +13,12 @@ module Legion
       RSA_OAEP_PREFIX = 'oaep'
       RSA_OAEP_PADDING = OpenSSL::PKey::RSA::PKCS1_OAEP_PADDING
       RSA_LEGACY_PADDING = OpenSSL::PKey::RSA::PKCS1_PADDING
+      SUPPORTED_RSA_KEY_BITS = [2048, 3072, 4096].freeze
 
       include Legion::Crypt::ClusterSecret
       include Legion::Logging::Helper
 
-      def encrypt(message)
+      def encrypt(message, **)
         cipher = OpenSSL::Cipher.new(AUTHENTICATED_CIPHER)
         cipher.encrypt
         cipher.key = cs
@@ -36,7 +37,7 @@ module Legion
         raise
       end
 
-      def decrypt(message, init_vector)
+      def decrypt(message, init_vector, **)
         secret = cs
         result = if authenticated_ciphertext?(message)
                    decrypt_authenticated(message, init_vector, secret)
@@ -50,7 +51,7 @@ module Legion
         raise
       end
 
-      def encrypt_from_keypair(message:, pub_key: public_key)
+      def encrypt_from_keypair(message:, pub_key: public_key, **)
         rsa_public_key = OpenSSL::PKey::RSA.new(pub_key)
 
         encrypted_message = rsa_public_key.public_encrypt(message, RSA_OAEP_PADDING)
@@ -80,12 +81,19 @@ module Legion
       end
 
       def private_key
-        @private_key ||= if Legion::Settings[:crypt][:read_private_key] && File.exist?('./legionio.key')
+        key_path = Legion::Settings[:crypt][:private_key_path]
+        @private_key ||= if Legion::Settings[:crypt][:read_private_key] && File.exist?(key_path)
                            log.info 'Cipher loading RSA private key from disk'
-                           OpenSSL::PKey::RSA.new File.read './legionio.key'
+                           OpenSSL::PKey::RSA.new File.read key_path
                          else
                            log.info 'Cipher generating RSA private key'
-                           OpenSSL::PKey::RSA.new 2048
+                           bits = Legion::Settings[:crypt][:rsa_key_bits]
+                           unless SUPPORTED_RSA_KEY_BITS.include?(bits)
+                             raise ArgumentError,
+                                   "unsupported RSA key size #{bits} (supported: #{SUPPORTED_RSA_KEY_BITS.join(', ')})"
+                           end
+
+                           OpenSSL::PKey::RSA.new(bits)
                          end
       rescue StandardError => e
         handle_exception(e, level: :error, operation: 'crypt.cipher.private_key')

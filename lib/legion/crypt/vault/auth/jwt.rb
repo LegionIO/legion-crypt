@@ -14,9 +14,9 @@ module Legion
           end
 
           # Issues a grant by presenting the given JWT to the configured role.
-          def authenticate(client:, jwt:, **)
+          def authenticate(host:, jwt:, **)
             jwt_config = cluster_config[:jwt]
-            secret = client.logical.write(path: jwt_config[:auth_path], data: { role: jwt_config[:role], jwt: jwt })
+            secret = host.logical_write(path: jwt_config[:auth_path], data: { role: jwt_config[:role], jwt: jwt })
             install_grant(secret)
           rescue Legion::Crypt::Vault::HTTPError => e
             raise AuthError, "Vault JWT auth failed: #{e.message}"

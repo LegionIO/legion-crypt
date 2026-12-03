@@ -3,7 +3,6 @@
 require 'spec_helper'
 require 'legion/crypt/vault/cluster'
 require 'legion/settings/resolver'
-require 'socket'
 
 RSpec.describe Legion::Crypt::Vault::Cluster do
   let(:cluster_alpha) do
@@ -78,260 +77,152 @@ RSpec.describe Legion::Crypt::Vault::Cluster do
     end
   end
 
-  describe '#vault_client' do
-    after { test_object.clear_vault_clients }
-
-    it 'reuses unchanged clients while isolating different clusters' do
-      alpha = test_object.vault_client(:alpha)
-      expect(test_object.vault_client).to equal(alpha)
-      expect(test_object.vault_client(:beta)).not_to equal(alpha)
-      expect(test_object.vault_client(:unknown)).to be_nil
+  describe '#selected_connected_cluster_name' do
+    it 'returns the named cluster when it is connected' do
+      expect(test_object.selected_connected_cluster_name(:alpha)).to eq(:alpha)
     end
 
-    it 'replaces clients when any connection attribute changes' do
-      changes = [
-        [:address, 'other.example.com', :address, 'https://other.example.com:8200'],
-        [:protocol, 'http', :address, 'http://other.example.com:8200'],
-        [:port, 8201, :address, 'http://other.example.com:8201'],
-        [:namespace, 'tenant', :namespace, 'tenant'],
-        [:tls, { verify: 'none' }, :ssl_verify, false],
-        [:token, 'replacement-token', :token, 'replacement-token']
-      ]
-      changes.each do |key, value, attribute, expected|
-        previous = test_object.vault_client(:alpha)
-        cluster_alpha[key] = value
-        replacement = test_object.vault_client(:alpha)
-        expect(replacement).not_to equal(previous)
-        expect(replacement.public_send(attribute)).to eq(expected)
-      end
+    it 'raises for a named cluster that is not connected' do
+      expect { test_object.selected_connected_cluster_name(:beta) }.to raise_error(ArgumentError, /not connected/)
     end
 
-    it 'detects in-place namespace changes and inherited namespace changes' do
-      Legion::Settings[:crypt][:vault][:vault_namespace] = +'first'
-      first = test_object.vault_client(:alpha)
-      Legion::Settings[:crypt][:vault][:vault_namespace].replace('second')
-      second = test_object.vault_client(:alpha)
-      expect(second).not_to equal(first)
-      expect(second.namespace).to eq('second')
-      cluster_alpha[:namespace] = nil
-      expect(test_object.vault_client(:alpha).namespace).to be_nil
+    it 'prefers the configured default among connected clusters' do
+      cluster_beta[:connected] = true
+      cluster_beta[:token] = 'token-beta'
+      expect(test_object.selected_connected_cluster_name).to eq(:alpha)
     end
 
-    it 'keeps the current client when a grant replaces its token' do
-      client = test_object.vault_client(:alpha)
-
-      test_object.publish_vault_grant(cluster_name: :alpha, client: client, auth_method: 'kerberos',
-                                      grant: { token: 'renewed-token', lease_duration: 3600, renewable: true })
-
-      expect(test_object.vault_client(:alpha)).to equal(client)
-      expect(client.token).to eq('renewed-token')
-      expect(cluster_alpha).to include(token: 'renewed-token', connected: true, relogin_required: false, auth_method: 'kerberos')
+    it 'falls back to the first connected cluster when the default is not connected' do
+      cluster_alpha[:connected] = false
+      cluster_beta[:connected] = true
+      cluster_beta[:token] = 'token-beta'
+      expect(test_object.selected_connected_cluster_name).to eq(:beta)
     end
 
-    it 'keeps the top-level connected flag current for named clusters' do
-      client = test_object.vault_client(:alpha)
-      expect(Legion::Settings[:crypt][:vault][:connected]).to be(false)
+    it 'returns nil when no cluster is connected' do
+      cluster_alpha[:connected] = false
+      expect(test_object.selected_connected_cluster_name).to be_nil
+    end
+  end
 
-      test_object.publish_vault_grant(cluster_name: :alpha, client: client, auth_method: 'kerberos',
-                                      grant: { token: 'renewed-token', lease_duration: 3600, renewable: true })
-      expect(Legion::Settings[:crypt][:vault][:connected]).to be(true)
-
-      test_object.disconnect_vault_grant(cluster_name: :alpha, token: 'renewed-token', relogin_required: false)
-      expect(Legion::Settings[:crypt][:vault][:connected]).to be(false)
+  describe '#resolve_cluster_name' do
+    it 'resolves a given name to a symbol' do
+      expect(test_object.resolve_cluster_name('beta')).to eq(:beta)
     end
 
-    it 'publishes grants into the live configuration after a settings rebuild' do
-      client = test_object.vault_client(:alpha)
-      Legion::Settings.loader.mark_dirty!
-      Legion::Settings.loader.to_hash
-      live = Legion::Settings[:crypt][:vault][:clusters][:alpha]
-      expect(live).not_to equal(cluster_alpha)
+    it 'resolves nil to the default cluster' do
+      expect(test_object.resolve_cluster_name(nil)).to eq(:alpha)
+    end
+  end
 
-      expires_at = test_object.publish_vault_grant(cluster_name: :alpha, client: client, auth_method: 'ldap',
-                                                   grant: { token: 'rotated-token', lease_duration: 60, renewable: false })
-
-      expect(live).to include(token: 'rotated-token', expires_at: expires_at, connected: true)
-      expect(cluster_alpha[:token]).to eq('token-alpha')
-      expect(test_object.vault_client(:alpha)).to equal(client)
+  describe '#resolve_connection' do
+    it 'resolves the address from protocol, address, and port' do
+      params = test_object.resolve_connection(cluster_name: :alpha)
+      expect(params[:address]).to eq('https://vault-alpha.example.com:8200')
+      expect(params[:timeout]).to eq(Legion::Settings[:crypt][:vault][:operation_timeout])
     end
 
-    it 'rejects a grant when the current token differs from the one it replaces' do
-      client = test_object.vault_client(:alpha)
+    it 'parses a full URL address, using the URL port unless an explicit port is set' do
+      cluster_alpha[:protocol] = nil
+      cluster_alpha[:port] = nil
+      cluster_alpha[:address] = 'https://url.example.com:9000'
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:address]).to eq('https://url.example.com:9000')
 
-      expect do
-        test_object.publish_vault_grant(cluster_name: :alpha, client: client, auth_method: 'kerberos', current_token: 'superseded-token',
-                                        grant: { token: 'late-token', lease_duration: 60 })
-      end.to raise_error(Legion::Crypt::Vault::GrantRejectedError)
-      expect(cluster_alpha[:token]).to eq('token-alpha')
-      expect(client.token).to eq('token-alpha')
+      cluster_alpha[:port] = 9001
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:address]).to eq('https://url.example.com:9001')
     end
 
-    it 'removes a cluster from the cache but keeps its retained client usable until shutdown' do
-      client = test_object.vault_client(:alpha)
-      connection = Faraday.new do |builder|
-        builder.adapter(:test) do |stub|
-          stub.get('/v1/sys/health') { [200, {}, Legion::JSON.dump({ initialized: true })] }
-        end
-      end
-      allow(client).to receive(:build_connection).and_return(connection)
-      test_clusters.delete(:alpha)
+    it 'resolves an explicit namespace and inherits the vault default otherwise' do
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:namespace])
+        .to eq(Legion::Settings[:crypt][:vault][:vault_namespace])
 
-      expect(test_object.vault_client(:alpha)).to be_nil
-      expect(client.sys.health_status.initialized?).to be(true)
-      test_object.clear_vault_clients
-      expect { client.sys.health_status }.to raise_error(IOError)
+      cluster_alpha[:namespace] = 'tenant/team'
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:namespace]).to eq('tenant/team')
     end
 
-    it 'keeps token renewal, lease reissue and revocation available through a displaced client' do
-      client = test_object.vault_client(:alpha)
-      revoked = []
-      reads = 0
-      connection = Faraday.new do |builder|
-        builder.adapter(:test) do |stub|
-          stub.get('/v1/database/creds/app') do
-            reads += 1
-            [200, {}, Legion::JSON.dump({ data: { username: "user-#{reads}" }, lease_id: "lease-#{reads}",
-                                         lease_duration: 3600, renewable: true })]
-          end
-          stub.put('/v1/auth/token/renew-self') do
-            [200, {}, Legion::JSON.dump({ auth: { lease_duration: 3600, renewable: true } })]
-          end
-          stub.put('/v1/sys/leases/revoke') do |request|
-            revoked << Legion::JSON.load(request.body)[:lease_id]
-            [204, {}, nil]
-          end
-        end
-      end
-      allow(client).to receive(:build_connection).and_return(connection)
-      manager = Legion::Crypt::Vault::Leases.new
-      manager.start(definitions: { database: { path: 'database/creds/app' } }, client: client)
-      cluster_alpha[:token] = 'new-token'
-      expect(test_object.vault_client(:alpha)).not_to equal(client)
+    it 'defaults TLS verification to peer and normalizes an explicit none' do
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:tls][:verify]).to eq(:peer)
 
-      expect(client.auth_token.renew_self.auth.lease_duration).to eq(3600)
-      expect(manager.reissue_lease(:database)).to be(true)
-      expect(manager.fetch(:database, :username)).to eq('user-2')
-      manager.shutdown
-      expect(revoked).to contain_exactly('lease-1', 'lease-2')
-      test_object.clear_vault_clients
-      expect { client.sys.health_status }.to raise_error(IOError)
-    ensure
-      manager&.reset!
+      cluster_alpha[:tls] = { verify: 'none' }
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:tls][:verify]).to eq(:none)
     end
 
-    it 'rejects a late authentication result after its client has been displaced' do
-      previous = test_object.vault_client(:alpha)
-      cluster_alpha[:namespace] = 'replacement-namespace'
-      current = test_object.vault_client(:alpha)
+    it 'keeps an explicit cluster peer verification when the registered default is none' do
+      Legion::Settings[:crypt][:vault][:tls][:verify] = 'none'
+      cluster_alpha[:tls] = { verify: 'peer' }
 
-      expect do
-        test_object.publish_vault_grant(cluster_name: :alpha, client: previous, grant: { token: 'stale-token' }, auth_method: 'ldap')
-      end.to raise_error(Legion::Crypt::Vault::GrantRejectedError)
-      expect(test_object.vault_client(:alpha)).to equal(current)
-      expect(current.token).to eq('token-alpha')
-      expect(cluster_alpha[:token]).to eq('token-alpha')
+      expect(test_object.resolve_connection(cluster_name: :alpha)[:tls][:verify]).to eq(:peer)
     end
 
-    it 'clears every entry even when one client cannot shut down' do
-      alpha = test_object.vault_client(:alpha)
-      beta = test_object.vault_client(:beta)
-      allow(alpha).to receive(:shutdown).and_raise(IOError, 'failed shutdown')
-      allow(beta).to receive(:shutdown).and_call_original
-      test_object.clear_vault_clients
-      expect(beta).to have_received(:shutdown).once
-      expect(test_object.vault_client(:alpha)).not_to equal(alpha)
-      expect(test_object.vault_client(:beta)).not_to equal(beta)
-    end
-
-    it 'bounds retirement without blocking a replacement client' do
-      Legion::Settings[:crypt][:vault][:operation_timeout] = 0.03
-      previous = test_object.vault_client(:alpha)
-      allow(previous).to receive(:shutdown) { sleep 10 }
-      cluster_alpha[:address] = 'replacement.example.com'
-      replacement = Timeout.timeout(0.5) { test_object.vault_client(:alpha) }
-      expect(replacement.address).to eq('https://replacement.example.com:8200')
-      expect(test_object.vault_client(:alpha)).to equal(replacement)
-    end
-
-    it 'uses a Vault-backed CA from another cached cluster to verify the TLS peer' do
-      key = OpenSSL::PKey::EC.generate('prime256v1')
-      certificate = OpenSSL::X509::Certificate.new
-      certificate.version = 2
-      certificate.serial = 1
-      certificate.subject = certificate.issuer = OpenSSL::X509::Name.parse('/CN=localhost')
-      certificate.public_key = key
-      certificate.not_before = Time.now - 60
-      certificate.not_after = Time.now + 3600
-      extensions = OpenSSL::X509::ExtensionFactory.new
-      extensions.subject_certificate = extensions.issuer_certificate = certificate
-      certificate.add_extension(extensions.create_extension('basicConstraints', 'CA:TRUE', true))
-      certificate.add_extension(extensions.create_extension('subjectAltName', 'IP:127.0.0.1'))
-      certificate.sign(key, OpenSSL::Digest.new('SHA256'))
-      listener = TCPServer.new('127.0.0.1', 0)
-      context = OpenSSL::SSL::SSLContext.new
-      context.cert = certificate
-      context.key = key
-      server = OpenSSL::SSL::SSLServer.new(listener, context)
-      responder = Thread.new do
-        socket = server.accept
-        loop do
-          line = socket.gets
-          break if line.nil? || line == "\r\n"
-        end
-        body = Legion::JSON.dump({ initialized: true })
-        socket.write("HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n#{body}")
-      ensure
-        socket&.close
-      end
-      primary = test_object.vault_client(:alpha)
-      connection = Faraday.new do |builder|
-        builder.adapter(:test) do |stub|
-          stub.get('/v1/secret/audit-ca') { [200, {}, Legion::JSON.dump({ data: { pem: certificate.to_pem } })] }
-        end
-      end
-      allow(primary).to receive(:build_connection).and_return(connection)
-      allow(Legion::Crypt).to receive(:read) { |path| test_object.vault_client(:alpha).logical.read(path: path).data }
-      cluster_beta.merge!(address: '127.0.0.1', port: listener.addr[1], tls: { ca: 'vault://secret/audit-ca#pem' })
-
-      secondary = test_object.vault_client(:beta)
-      expect(secondary.sys.health_status.initialized?).to be(true)
-      expect(secondary.ssl_verify).to be(true)
-      expect(secondary.ca).to eq(certificate.to_pem)
-    ensure
-      listener&.close
-      responder&.kill
-      responder&.join
-    end
-
-    it 'rejects a client whose TLS construction finishes after the cache is cleared' do
-      entered = Queue.new
-      release = Queue.new
-      allow(Legion::Crypt::TLS).to receive(:resolve).and_wrap_original do |original, *args|
-        entered << true
-        release.pop
-        original.call(*args)
-      end
-      worker = Thread.new do
-        test_object.vault_client(:alpha)
-      rescue IOError => e
-        e
-      end
-      Timeout.timeout(1) { entered.pop }
-      test_object.clear_vault_clients
-      release << true
-      Timeout.timeout(1) { worker.join }
-
-      expect(worker.value).to be_a(IOError)
-    ensure
-      worker&.kill
-      worker&.join
+    it 'rejects an unknown cluster' do
+      expect { test_object.resolve_connection(cluster_name: :unknown) }.to raise_error(KeyError)
     end
 
     it 'rejects explicitly configured TLS material that cannot be resolved' do
       cluster_beta[:tls] = { ca: 'vault://secret/missing#pem' }
-      allow(Legion::Crypt).to receive(:read).with('secret/missing').and_return(nil)
+      allow(Legion::Settings::Resolver).to receive(:resolve_value).and_return(nil)
 
-      expect { test_object.vault_client(:beta) }.to raise_error(IOError)
+      expect { test_object.resolve_connection(cluster_name: :beta) }.to raise_error(IOError, /could not be resolved/)
+    end
+
+    it 'rejects a circular Vault TLS material dependency' do
+      cluster_alpha[:tls] = { ca: 'vault://secret/self#pem' }
+      allow(Legion::Crypt::TLS).to receive(:resolve) { |*| test_object.resolve_connection(cluster_name: :alpha) }
+
+      expect { test_object.resolve_connection(cluster_name: :alpha) }.to raise_error(IOError, /Circular/)
+    end
+  end
+
+  describe '#cluster_healthy?' do
+    it 'returns true when the probe observes an initialized Vault' do
+      allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+        connection = original.call(**options) do |builder|
+          configure.call(builder)
+          builder.adapter(:test) do |stub|
+            stub.get('/v1/sys/health') do
+              [200, { 'Content-Type' => 'application/json' },
+               Legion::JSON.dump({ initialized: true })]
+            end
+          end
+        end
+        connection
+      end
+
+      expect(test_object.cluster_healthy?(cluster_name: :alpha)).to be(true)
+    end
+
+    it 'treats a standby Vault as healthy' do
+      allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+        connection = original.call(**options) do |builder|
+          configure.call(builder)
+          builder.adapter(:test) do |stub|
+            stub.get('/v1/sys/health') do
+              [429, { 'Content-Type' => 'application/json' },
+               Legion::JSON.dump({ initialized: true, standby: true })]
+            end
+          end
+        end
+        connection
+      end
+
+      expect(test_object.cluster_healthy?(cluster_name: :alpha)).to be(true)
+    end
+
+    it 'returns false when the Vault reports not initialized' do
+      allow(Faraday).to receive(:new).and_wrap_original do |original, **options, &configure|
+        connection = original.call(**options) do |builder|
+          configure.call(builder)
+          builder.adapter(:test) do |stub|
+            stub.get('/v1/sys/health') do
+              [200, { 'Content-Type' => 'application/json' },
+               Legion::JSON.dump({ initialized: false })]
+            end
+          end
+        end
+        connection
+      end
+
+      expect(test_object.cluster_healthy?(cluster_name: :alpha)).to be(false)
     end
   end
 end

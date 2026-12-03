@@ -8,7 +8,7 @@ RSpec.describe Legion::Crypt::CertRotation do
   subject(:rotation) { described_class.new }
 
   let(:cert_data) { { cert: 'certificate', key: 'private-key', ca_chain: [], serial: 'original', expiry: Time.now + 86_400 } }
-  let(:crypt_settings) { { mtls: { enabled: true, renewal_window: 0.5 } } }
+  let(:crypt_settings) { { mtls: Legion::Crypt::Settings.mtls.merge(enabled: true, renewal_window: 0.5) } }
   let(:events) { Queue.new }
 
   around do |example|
@@ -26,8 +26,8 @@ RSpec.describe Legion::Crypt::CertRotation do
     allow(Legion::Crypt::Mtls).to receive(:issue_cert).and_return(cert_data)
     stub_const('Legion::Events', double('Events'))
     allow(Legion::Events).to receive(:emit) { |name, **payload| events << [name, payload] }
-    stub_const('Legion::Crypt::CertRotation::INITIAL_RETRY_DELAY', 0.02)
-    stub_const('Legion::Crypt::CertRotation::MAX_RETRY_DELAY', 0.08)
+    Legion::Settings[:crypt][:mtls][:rotation_retry_initial] = 0.02
+    Legion::Settings[:crypt][:mtls][:rotation_retry_max] = 0.08
   end
 
   after { rotation.stop }

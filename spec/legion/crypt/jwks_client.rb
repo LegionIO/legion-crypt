@@ -8,12 +8,12 @@ RSpec.describe Legion::Crypt::JwksClient do
   let(:rsa_key) { OpenSSL::PKey::RSA.generate(2048) }
   let(:jwk) { JWT::JWK.new(rsa_key, kid: 'test-kid-1') }
   let(:jwks_response) do
-    { 'keys' => [jwk.export.transform_keys(&:to_s)] }.to_json
+    Legion::JSON.dump({ 'keys' => [jwk.export.transform_keys(&:to_s)] })
   end
   let(:rotated_key) { OpenSSL::PKey::RSA.generate(2048) }
-  let(:rotated_response) { { keys: [JWT::JWK.new(rotated_key, kid: 'rotated-kid').export] }.to_json }
+  let(:rotated_response) { Legion::JSON.dump({ keys: [JWT::JWK.new(rotated_key, kid: 'rotated-kid').export] }) }
 
-  before { described_class.clear_cache }
+  before { described_class.clear_cache! }
 
   describe '.fetch_keys' do
     it 'fetches and parses JWKS from a URL' do
@@ -47,7 +47,7 @@ RSpec.describe Legion::Crypt::JwksClient do
     end
 
     it 'skips malformed keys without raising' do
-      bad_response = { 'keys' => [{ 'kid' => 'bad', 'kty' => 'invalid' }, jwk.export.transform_keys(&:to_s)] }.to_json
+      bad_response = Legion::JSON.dump({ 'keys' => [{ 'kid' => 'bad', 'kty' => 'invalid' }, jwk.export.transform_keys(&:to_s)] })
       allow(described_class).to receive(:http_get).and_return(bad_response)
 
       keys = described_class.fetch_keys(jwks_url)
@@ -114,7 +114,7 @@ RSpec.describe Legion::Crypt::JwksClient do
         .to raise_error(Legion::Crypt::JWT::InvalidTokenError)
 
       allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC)
-                                               .and_return(100.0 + described_class::MISS_REFRESH_COOLDOWN + 1)
+                                               .and_return(100.0 + Legion::Settings[:crypt][:jwt][:jwks_miss_refresh_cooldown] + 1)
       allow(described_class).to receive(:http_get).and_return(rotated_response)
       expect(described_class.find_key(jwks_url, 'rotated-kid').to_der).to eq(rotated_key.public_key.to_der)
     end
@@ -122,10 +122,10 @@ RSpec.describe Legion::Crypt::JwksClient do
     it 'refreshes an expired cache even when the requested key was previously present' do
       now = Time.now
       allow(Time).to receive(:now).and_return(now)
-      replacement = { keys: [JWT::JWK.new(rotated_key, kid: 'test-kid-1').export] }.to_json
+      replacement = Legion::JSON.dump({ keys: [JWT::JWK.new(rotated_key, kid: 'test-kid-1').export] })
       allow(described_class).to receive(:http_get).and_return(jwks_response, replacement)
       described_class.fetch_keys(jwks_url)
-      allow(Time).to receive(:now).and_return(now + described_class::CACHE_TTL + 1)
+      allow(Time).to receive(:now).and_return(now + Legion::Settings[:crypt][:jwt][:jwks_cache_ttl] + 1)
       expect(described_class.find_key(jwks_url, 'test-kid-1').to_der).to eq(rotated_key.public_key.to_der)
       expect(described_class).to have_received(:http_get).twice
     end
@@ -139,12 +139,12 @@ RSpec.describe Legion::Crypt::JwksClient do
     end
   end
 
-  describe '.clear_cache' do
+  describe '.clear_cache!' do
     it 'forces the next lookup to load current upstream key material' do
-      replacement = { keys: [JWT::JWK.new(rotated_key, kid: 'test-kid-1').export] }.to_json
+      replacement = Legion::JSON.dump({ keys: [JWT::JWK.new(rotated_key, kid: 'test-kid-1').export] })
       allow(described_class).to receive(:http_get).and_return(jwks_response, replacement)
       described_class.fetch_keys(jwks_url)
-      described_class.clear_cache
+      described_class.clear_cache!
       expect(described_class.find_key(jwks_url, 'test-kid-1').to_der).to eq(rotated_key.public_key.to_der)
     end
   end

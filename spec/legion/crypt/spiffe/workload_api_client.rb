@@ -164,8 +164,8 @@ RSpec.describe Legion::Crypt::Spiffe::WorkloadApiClient do
 
     %i[connect preface settings handshake_flush request request_flush read].each do |phase|
       it "bounds blocked #{phase} operations and closes any acquired socket" do
-        stub_const('Legion::Crypt::Spiffe::WorkloadApiClient::CONNECT_TIMEOUT', 0.02)
-        stub_const('Legion::Crypt::Spiffe::WorkloadApiClient::READ_TIMEOUT', 0.05)
+        Legion::Settings[:crypt][:spiffe][:connect_timeout] = 0.02
+        Legion::Settings[:crypt][:spiffe][:read_timeout] = 0.05
         blocked = Queue.new
         allow(UNIXSocket).to receive(:new) { blocked.pop } if phase == :connect
         writes = 0
@@ -191,8 +191,8 @@ RSpec.describe Legion::Crypt::Spiffe::WorkloadApiClient do
     end
 
     it 'does not restart the operation deadline after request writes finish' do
-      stub_const('Legion::Crypt::Spiffe::WorkloadApiClient::CONNECT_TIMEOUT', 0.1)
-      stub_const('Legion::Crypt::Spiffe::WorkloadApiClient::READ_TIMEOUT', 0.12)
+      Legion::Settings[:crypt][:spiffe][:connect_timeout] = 0.1
+      Legion::Settings[:crypt][:spiffe][:read_timeout] = 0.12
       blocked = Queue.new
       allow(socket).to receive(:write) do |bytes|
         sleep(0.025)
@@ -209,7 +209,7 @@ RSpec.describe Legion::Crypt::Spiffe::WorkloadApiClient do
     end
 
     it 'bounds availability probes when connecting stalls' do
-      stub_const('Legion::Crypt::Spiffe::WorkloadApiClient::CONNECT_TIMEOUT', 0.02)
+      Legion::Settings[:crypt][:spiffe][:connect_timeout] = 0.02
       blocked = Queue.new
       allow(UNIXSocket).to receive(:new) { blocked.pop }
 
@@ -275,24 +275,30 @@ RSpec.describe Legion::Crypt::Spiffe::WorkloadApiClient do
     describe '#extract_jwt_expiry' do
       it 'extracts exp from a real-looking JWT payload segment' do
         exp    = (Time.now + 3600).to_i
-        claims = { 'exp' => exp }.to_json
+        claims = Legion::JSON.dump({ 'exp' => exp })
         b64    = Base64.urlsafe_encode64(claims, padding: false)
         token  = "header.#{b64}.sig"
         result = client.send(:extract_jwt_expiry, token)
         expect(result.to_i).to be_within(2).of(exp)
       end
 
-      it 'returns a future time when JWT has no exp claim' do
-        claims = { 'sub' => 'test' }.to_json
+      it 'fails closed when the JWT has no exp claim — no invented expiry' do
+        claims = Legion::JSON.dump({ 'sub' => 'test' })
         b64    = Base64.urlsafe_encode64(claims, padding: false)
         token  = "header.#{b64}.sig"
-        result = client.send(:extract_jwt_expiry, token)
-        expect(result).to be > Time.now
+        expect { client.send(:extract_jwt_expiry, token) }.to raise_error(Legion::Crypt::Spiffe::SvidError)
       end
 
-      it 'returns a future time for a malformed token' do
-        result = client.send(:extract_jwt_expiry, 'not.a.jwt')
-        expect(result).to be > Time.now
+      it 'fails closed for a malformed token' do
+        expect { client.send(:extract_jwt_expiry, 'not.a.jwt') }.to raise_error(Legion::Crypt::Spiffe::SvidError)
+      end
+
+      it 'fails closed on a malformed exp value rather than partially interpreting it' do
+        claims = Legion::JSON.dump({ 'exp' => '9999999999junk' })
+        b64    = Base64.urlsafe_encode64(claims, padding: false)
+        token  = "header.#{b64}.sig"
+
+        expect { client.send(:extract_jwt_expiry, token) }.to raise_error(Legion::Crypt::Spiffe::SvidError)
       end
     end
   end
